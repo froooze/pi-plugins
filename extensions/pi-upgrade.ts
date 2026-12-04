@@ -327,12 +327,19 @@ export async function runPiUpgrade(options: UpgradeOptions, log: Logger = () => 
 		const diff = await exec("git", ["--no-pager", "log", "--oneline", "--graph", "--decorate", `HEAD..${upstream}`]);
 		for (const line of diff.stdout.trim().split("\n")) log(line);
 	}
-	if (outgoing > 0 && incoming > 0) {
-		log(`warning: local branch is ${outgoing} ahead and ${incoming} behind; git pull --ff-only may refuse`);
+	// A local commit plus upstream commits creates divergent history. Fast-forward
+	// pulls cannot handle that; rebase preserves the local commit(s) on top of
+	// upstream without discarding them. Git will stop safely if conflicts occur.
+	const divergent = outgoing > 0 && incoming > 0;
+	const pullArgs = divergent
+		? ["pull", "--rebase", REMOTE, BRANCH]
+		: ["pull", "--ff-only", REMOTE, BRANCH];
+	if (divergent) {
+		log(`local branch is ${outgoing} ahead and ${incoming} behind; rebasing local commits on ${REMOTE}/${BRANCH}`);
 	}
 
-	log(`git pull --ff-only ${REMOTE} ${BRANCH}`);
-	const pull = await exec("git", ["pull", "--ff-only", REMOTE, BRANCH]);
+	log(`git ${pullArgs.join(" ")}`);
+	const pull = await exec("git", pullArgs);
 	if (pull.code !== 0) {
 		return { ok: false, message: `git pull failed:\n${lastLines(pull)}` };
 	}
