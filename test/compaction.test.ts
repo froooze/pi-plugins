@@ -62,3 +62,13 @@ test("the Pi kept tail is larger than the retained tool-output budget", () => {
 		`keepRecentTokens ${KEEP_RECENT_TOKENS} must exceed the tool-output budget ${RETAINED_TOOL_OUTPUT_MAX_TOKENS}`,
 	);
 });
+
+test("the Pi kept tail stays roughly double the retained tool-output budget", () => {
+	// The tail is sized so tool output and conversation each get about half.
+	// Deriving it from the threshold's tool budget keeps it from drifting when
+	// the 1M compaction threshold changes.
+	assert.ok(
+		KEEP_RECENT_TOKENS >= 2 * RETAINED_TOOL_OUTPUT_MAX_TOKENS,
+		`keepRecentTokens ${KEEP_RECENT_TOKENS} should be >= 2x tool-output budget ${RETAINED_TOOL_OUTPUT_MAX_TOKENS}`,
+	);
+});

@@ -2,7 +2,7 @@
  * blackhole-defaults - warn when a blackhole/Pi setting is shadowed.
  *
  * The preferred and enforced pi-blackhole values (engine, `tailBehavior:
- * pi-default`, 300k backstop, 29.5k retained tool output, memory off, ...) and
+ * pi-default`, 400k backstop, 39.5k retained tool output, memory off, ...) and
  * Pi's `compaction.keepRecentTokens` cut are declared in the repo-versioned
  * `settings-defaults.json` and written by the `settings-defaults` extension.
  * This extension only reports the sources that still outrank those global

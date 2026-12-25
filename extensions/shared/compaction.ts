@@ -17,10 +17,12 @@
  * only fires as the safety net.
  *
  * DeepSeek is empirically proven to serve ~298k (34 turns >256k, max 297,822,
- * all successful); muse/glm are set to match by choice and are not yet observed
- * that high.
+ * all successful); 395k is a deliberate policy choice above that observed
+ * ceiling, so it is not yet proven to be served. muse/glm are set to match by
+ * choice and are not yet observed that high either. With a 1M window and 384k
+ * max output, 395k still leaves room for one full-output turn.
  */
-export const COMPACT_PER_MODEL_1M = 295_000;
+export const COMPACT_PER_MODEL_1M = 395_000;
 
 /**
  * Auto-compact threshold (tokens) for `gpt-5.6-luna`: ~85% of its 272k
@@ -57,7 +59,7 @@ export const COMPACT_PER_MODEL_DEFAULT = 249_000;
  * blackhole only serves as the safety net (disabled / cooldown / stale-ctx).
  * `test/compaction.test.ts` enforces the invariant.
  */
-export const COMPACT_BACKSTOP_TOKENS = 300_000;
+export const COMPACT_BACKSTOP_TOKENS = 400_000;
 
 /**
  * How much recent tool output blackhole may retain in the post-compaction
@@ -67,7 +69,7 @@ export const COMPACT_BACKSTOP_TOKENS = 300_000;
  */
 export const RETAINED_TOOL_OUTPUT_RATIO = 0.1;
 
-/** Retained tool-output budget (tokens); 10% of 295k = 29500. */
+/** Retained tool-output budget (tokens); 10% of 395k = 39500. */
 export const RETAINED_TOOL_OUTPUT_MAX_TOKENS = Math.round(
 	COMPACT_PER_MODEL_1M * RETAINED_TOOL_OUTPUT_RATIO,
 );
@@ -77,11 +79,13 @@ export const RETAINED_TOOL_OUTPUT_MAX_TOKENS = Math.round(
  * (`compaction.keepRecentTokens` in Pi's global `settings.json`). Blackhole runs
  * with `tailBehavior: "pi-default"`, so it honours Pi's cut and this is the
  * verbatim tail that survives each compaction. Sized at roughly double
- * `RETAINED_TOOL_OUTPUT_MAX_TOKENS` so the kept tail is about half tool output
- * and half conversation; on a 1M-window model a 60k tail is ~6%.
+ * `RETAINED_TOOL_OUTPUT_MAX_TOKENS` (80k vs 39.5k) so the kept tail is about
+ * half tool output and half conversation; on a 1M-window model an 80k tail
+ * is ~8%. It scales with the 1M threshold (was 60k when the threshold was
+ * 295k).
  *
  * `blackhole-defaults.ts` mirrors this into `settings.json`. Pi reads settings
  * once at startup, so the write takes effect after `/reload` or a restart.
  * `test/compaction.test.ts` enforces that it exceeds the tool-output budget.
  */
-export const KEEP_RECENT_TOKENS = 60_000;
+export const KEEP_RECENT_TOKENS = 80_000;

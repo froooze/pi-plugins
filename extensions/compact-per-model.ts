@@ -12,14 +12,14 @@
  *   blackhole's `session_before_compact` pipeline — blackhole keeps owning
  *   the *engine* (deterministic summary), this extension owns the *timing*.
  *
- * 300k is blackhole's global backstop (set in the global config by
+ * 400k is blackhole's global backstop (set in the global config by
  * `blackhole-defaults.ts`; a project-local config or `PI_BLACKHOLE_*` env var
- * can shadow it). This extension sets the operative policy *below* it: 295k
+ * can shadow it). This extension sets the operative policy *below* it: 395k
  * for the listed 1M-window models (muse-spark, glm, deepseek V4, Space Bunny
  * Free), 249k as the fallback default for unlisted models, 230k for luna
  * (~85% of its 272k window), 165k for mimo-v2.6-flash-free (82.5% of its
  * 200k window — the fallback would sit above that window itself). Every
- * per-model value is strictly under the 300k backstop, so per-model timing
+ * per-model value is strictly under the 400k backstop, so per-model timing
  * always wins and blackhole only fires as the safety net (disabled /
  * cooldown / stale-ctx cases) — the two triggers no
  * longer race on the same boundary. Blackhole still owns the *engine*
@@ -36,11 +36,11 @@
  *   "cooldownMs": 30000,
  *   "notify": true,
  *   "models": {
- *     "opencode/muse-spark-1.3-contributor-free": 295000,
- *     "opencode/space-bunny-free": 295000,
+ *     "opencode/muse-spark-1.3-contributor-free": 395000,
+ *     "opencode/space-bunny-free": 395000,
  *     "openai-codex/gpt-5.6-luna": 230000,
  *     "opencode/mimo-v2.6-flash-free": 165000,
- *     "opencode-go/deepseek-v4.1-flash": 295000
+ *     "opencode-go/deepseek-v4.1-flash": 395000
  *   }
  * }
  *
@@ -79,8 +79,8 @@ const DEFAULTS: Config = {
 	cooldownMs: 30_000,
 	notify: true,
 	removedModels: [],
-	// 295k is the operative policy for the listed 1M-window models, strictly
-	// below blackhole's 300k global backstop (`blackhole-defaults.ts`) so
+	// 395k is the operative policy for the listed 1M-window models, strictly
+	// below blackhole's 400k global backstop (`blackhole-defaults.ts`) so
 	// per-model timing always wins and blackhole stays a pure fallback. luna
 	// undercuts at ~85% of its 272k window (short-context pricing tier); 85% of
 	// 272k = 231.2k → 230k. The 249k fallback (`default`) still applies to any
