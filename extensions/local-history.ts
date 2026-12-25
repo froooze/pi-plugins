@@ -255,6 +255,8 @@ export class SessionHistory {
 	private pending = new Map<string, PendingCapture>();
 	private dirty = new Set<string>();
 	private skippedPaths = new Set<string>();
+	/** In-flight edit/write calls: toolCallId -> absolute path. */
+	private calls = new Map<string, string>();
 
 	constructor(dir: string, caps: Partial<HistoryCaps> = {}) {
 		this.dir = dir;
@@ -284,7 +286,8 @@ export class SessionHistory {
 		this.redo = index.redo;
 	}
 
-	async persist(): Promise<void> {
+	/** Persist the index; returns false when the best-effort write failed. */
+	async persist(): Promise<boolean> {
 		try {
 			await fs.mkdir(this.dir, { recursive: true });
 			await writeJsonAtomic(join(this.dir, INDEX_FILE), {
@@ -292,8 +295,10 @@ export class SessionHistory {
 				undo: this.undo,
 				redo: this.redo,
 			});
+			return true;
 		} catch {
 			// Best effort: in-memory stacks still work for this process.
+			return false;
 		}
 	}
 
@@ -307,29 +312,37 @@ export class SessionHistory {
 		if (existing) {
 			return existing.backup ? "captured" : existing.existed ? "skipped" : "created";
 		}
-		let content: Buffer | null = null;
+		const markSkipped = (): "skipped" => {
+			this.pending.set(absPath, { existed: true, backup: null, bytes: 0 });
+			this.skippedPaths.add(absPath);
+			return "skipped";
+		};
+		// Stat first so an oversized file is never read into memory just to
+		// discover it exceeds the snapshot cap.
+		let stat;
+		try {
+			stat = await fs.stat(absPath);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+				this.pending.set(absPath, { existed: false, backup: null, bytes: 0 });
+				return "created";
+			}
+			return markSkipped();
+		}
+		if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return markSkipped();
+		let content: Buffer;
 		try {
 			content = await fs.readFile(absPath);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-				// Absent: recorded as a creation below.
-			} else {
-				// Unreadable is not absent: track as existed-but-unsnapshotted
-				// so the step warns instead of silently leaving it unrestored.
-				this.pending.set(absPath, { existed: true, backup: null, bytes: 0 });
-				this.skippedPaths.add(absPath);
-				return "skipped";
+				this.pending.set(absPath, { existed: false, backup: null, bytes: 0 });
+				return "created";
 			}
+			// Unreadable is not absent: track as existed-but-unsnapshotted
+			// so the step warns instead of silently leaving it unrestored.
+			return markSkipped();
 		}
-		if (content === null) {
-			this.pending.set(absPath, { existed: false, backup: null, bytes: 0 });
-			return "created";
-		}
-		if (content.length > MAX_FILE_BYTES) {
-			this.pending.set(absPath, { existed: true, backup: null, bytes: 0 });
-			this.skippedPaths.add(absPath);
-			return "skipped";
-		}
+		if (content.length > MAX_FILE_BYTES) return markSkipped();
 		// Random backup name: the sidecar survives process restarts, so a
 		// counter would collide with (and overwrite) backups from a previous run.
 		const backup = `bk-${randomUUID()}.bak`;
@@ -337,12 +350,41 @@ export class SessionHistory {
 			await fs.mkdir(this.dir, { recursive: true });
 			await fs.writeFile(join(this.dir, backup), content);
 		} catch {
-			this.pending.set(absPath, { existed: true, backup: null, bytes: 0 });
-			this.skippedPaths.add(absPath);
-			return "skipped";
+			return markSkipped();
 		}
 		this.pending.set(absPath, { existed: true, backup, bytes: content.length });
 		return "captured";
+	}
+
+	/**
+	 * Track an edit/write call before it runs. Multiple calls to the same path
+	 * in one turn share the first before-image; call ids keep a failed call
+	 * from dropping a capture still owned by an earlier/parallel success.
+	 */
+	async beginCall(toolCallId: string, absPath: string): Promise<void> {
+		this.calls.set(toolCallId, absPath);
+		try {
+			await this.captureBefore(absPath);
+		} catch (error) {
+			this.calls.delete(toolCallId);
+			throw error;
+		}
+	}
+
+	/** Finish an edit/write call: success marks dirty, failure drops only unused captures. */
+	async endCall(toolCallId: string, isError: boolean): Promise<void> {
+		const absPath = this.calls.get(toolCallId);
+		if (absPath === undefined) return;
+		this.calls.delete(toolCallId);
+		if (!isError) {
+			this.markDirty(absPath);
+			return;
+		}
+		if (this.dirty.has(absPath)) return;
+		for (const activePath of this.calls.values()) {
+			if (activePath === absPath) return;
+		}
+		await this.dropPending(absPath);
 	}
 
 	/** Drop a pending capture (tool failed, file unchanged). */
@@ -393,6 +435,7 @@ export class SessionHistory {
 		}
 		this.pending.clear();
 		this.dirty.clear();
+		this.calls.clear();
 		const skipped = [...this.skippedPaths].filter((p) =>
 			files.some((f) => f.path === p && f.backup === null && f.existed),
 		);
@@ -430,11 +473,14 @@ export class SessionHistory {
 		this.undo.push(turn);
 	}
 
-	async clearRedo(): Promise<void> {
-		if (this.redo.length === 0) return;
-		await this.discardRedoFiles();
+	/** Drop all undo/redo history (used after foreign tree navigation). */
+	async clearAll(): Promise<void> {
+		this.calls.clear();
+		if (this.undo.length === 0 && this.redo.length === 0) return;
+		const dropped = [...this.undo, ...this.redo];
+		this.undo = [];
 		this.redo = [];
-		await this.persist();
+		if (await this.persist()) await this.discardTurnFiles(dropped);
 	}
 
 	private async discardRedoFiles(): Promise<void> {
@@ -572,12 +618,25 @@ export async function snapshotCurrentFile(
 	history: SessionHistory,
 	absPath: string,
 ): Promise<StoredFile> {
+	// Stat before reading so redo/undo snapshots of huge or non-regular files
+	// are skipped without pulling the whole file into memory.
+	try {
+		const stat = await fs.stat(absPath);
+		if (!stat.isFile() || stat.size > MAX_FILE_BYTES) {
+			return { path: absPath, backup: null, existed: true, bytes: 0 };
+		}
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+			return { path: absPath, backup: null, existed: false, bytes: 0 };
+		}
+		// Unreadable is not absent: report "existed but unsnapshotted" so a
+		// later restore leaves the file alone instead of deleting it.
+		return { path: absPath, backup: null, existed: true, bytes: 0 };
+	}
 	let current;
 	try {
 		current = await readCurrentFile(absPath);
 	} catch {
-		// Unreadable is not absent: report "existed but unsnapshotted" so a
-		// later restore leaves the file alone instead of deleting it.
 		return { path: absPath, backup: null, existed: true, bytes: 0 };
 	}
 	if (!current.existed || current.content === null) {
@@ -641,11 +700,17 @@ export async function applyStoredFiles(
 	return { restored, missing, skipped };
 }
 
-function describeFiles(turn: StoredTurn, result: ApplyResult): string {
+export function describeFiles(turn: StoredTurn, result: ApplyResult): string {
 	const parts: string[] = [];
 	if (result.restored > 0) parts.push(`${result.restored} file${result.restored === 1 ? "" : "s"} restored`);
 	if (result.missing > 0) parts.push(`${result.missing} backup${result.missing === 1 ? "" : "s"} missing`);
-	const skippedCount = result.skipped + turn.skipped.length;
+	// `result.skipped` already counts files in `turn.files` left unrestored;
+	// only add legacy/extra `turn.skipped` paths not represented there.
+	const skippedInFiles = new Set(
+		turn.files.filter((f) => f.existed && f.backup === null).map((f) => f.path),
+	);
+	const extraSkipped = turn.skipped.filter((p) => !skippedInFiles.has(p)).length;
+	const skippedCount = result.skipped + extraSkipped;
 	if (skippedCount > 0)
 		parts.push(`${skippedCount} file${skippedCount === 1 ? "" : "s"} not tracked (too large or unreadable)`);
 	if (parts.length === 0) return "conversation moved (that turn wrote no files)";
@@ -706,7 +771,10 @@ export default function localHistory(pi: ExtensionAPI) {
 			const absPath = resolveToolPath(ctx.cwd, raw);
 			if (!absPath || isSkippedPath(ctx.cwd, absPath)) return;
 			const sessionId = ctx.sessionManager.getSessionId();
-			await historyFor(sessionId, ctx.sessionManager.getSessionDir()).captureBefore(absPath);
+			await historyFor(sessionId, ctx.sessionManager.getSessionDir()).beginCall(
+				event.toolCallId,
+				absPath,
+			);
 		} catch {
 			// Capture is best effort; the tool itself still runs.
 		}
@@ -715,17 +783,10 @@ export default function localHistory(pi: ExtensionAPI) {
 	pi.on("tool_result", async (event, ctx) => {
 		try {
 			if (event.toolName !== "edit" && event.toolName !== "write") return;
-			const raw = (event.input as { path?: unknown } | undefined)?.path;
-			const absPath = resolveToolPath(ctx.cwd, raw);
-			if (!absPath) return;
 			const sessionId = ctx.sessionManager.getSessionId();
 			const history = histories.get(sessionId);
 			if (!history) return;
-			if (event.isError) {
-				await history.dropPending(absPath);
-			} else {
-				history.markDirty(absPath);
-			}
+			await history.endCall(event.toolCallId, event.isError);
 		} catch {
 			// Never break tool results.
 		}
@@ -769,12 +830,15 @@ export default function localHistory(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("session_tree", async () => {
+	pi.on("session_tree", async (_event, ctx) => {
 		try {
 			if (ownNavInFlight) return;
-			for (const history of histories.values()) {
-				await history.clearRedo();
-			}
+			// Foreign navigation (e.g. /tree) moves the conversation without
+			// restoring files, so snapshots anchored to the old branch no longer
+			// line up with either the branch or disk. Drop both stacks.
+			const sessionId = ctx.sessionManager.getSessionId();
+			const history = histories.get(sessionId);
+			if (history) await history.clearAll();
 		} catch {
 			// Non-fatal.
 		}
@@ -789,11 +853,29 @@ export default function localHistory(pi: ExtensionAPI) {
 		const sessionId = ctx.sessionManager.getSessionId();
 		const history = historyFor(sessionId, ctx.sessionManager.getSessionDir());
 		await history.load();
-		const turn = history.popUndo();
+		const turn = history.undo.at(-1);
 		if (!turn) {
 			ctx.ui.notify("Nothing to undo in this session.", "info");
 			return;
 		}
+		// Navigate first: a cancelled/failed move must leave files and stacks
+		// untouched. Explicit summarize:false guarantees no branch summary/tokens.
+		if (turn.userMsgId && ctx.sessionManager.getEntry(turn.userMsgId)) {
+			ownNavInFlight = true;
+			try {
+				const nav = await ctx.navigateTree(turn.userMsgId, { summarize: false });
+				if (nav?.cancelled) {
+					ctx.ui.notify("Undo cancelled; files and history were left unchanged.", "warning");
+					return;
+				}
+			} catch {
+				ctx.ui.notify("Undo cancelled; files and history were left unchanged.", "warning");
+				return;
+			} finally {
+				ownNavInFlight = false;
+			}
+		}
+		history.popUndo();
 		// Record the present as the redo step before overwriting it.
 		const redoFiles: StoredFile[] = [];
 		for (const file of turn.files) {
@@ -809,22 +891,8 @@ export default function localHistory(pi: ExtensionAPI) {
 			skipped: [],
 		});
 		await history.enforceCaps();
-		await history.persist();
-		if (turn.userMsgId && ctx.sessionManager.getEntry(turn.userMsgId)) {
-			ownNavInFlight = true;
-			try {
-				const nav = await ctx.navigateTree(turn.userMsgId);
-				if (nav?.cancelled) {
-					ctx.ui.notify("Files restored, but conversation navigation was cancelled.", "warning");
-					return;
-				}
-			} catch {
-				ctx.ui.notify("Files restored, but conversation navigation was cancelled.", "warning");
-				return;
-			} finally {
-				ownNavInFlight = false;
-			}
-		}
+		// Drop the superseded before-images only after the new stacks persisted.
+		if (await history.persist()) await sweepUnreferencedBackups(history);
 		ctx.ui.notify(`Undid last turn: ${describeFiles(turn, result)}.`, "info");
 	}
 
@@ -837,11 +905,28 @@ export default function localHistory(pi: ExtensionAPI) {
 		const sessionId = ctx.sessionManager.getSessionId();
 		const history = historyFor(sessionId, ctx.sessionManager.getSessionDir());
 		await history.load();
-		const turn = history.popRedo();
+		const turn = history.redo.at(-1);
 		if (!turn) {
 			ctx.ui.notify("Nothing to redo in this session.", "info");
 			return;
 		}
+		// Navigate first so cancellation leaves files and history untouched.
+		if (turn.endLeafId && ctx.sessionManager.getEntry(turn.endLeafId)) {
+			ownNavInFlight = true;
+			try {
+				const nav = await ctx.navigateTree(turn.endLeafId, { summarize: false });
+				if (nav?.cancelled) {
+					ctx.ui.notify("Redo cancelled; files and history were left unchanged.", "warning");
+					return;
+				}
+			} catch {
+				ctx.ui.notify("Redo cancelled; files and history were left unchanged.", "warning");
+				return;
+			} finally {
+				ownNavInFlight = false;
+			}
+		}
+		history.popRedo();
 		// The current state becomes the undo step for this redo.
 		const undoFiles: StoredFile[] = [];
 		for (const file of turn.files) {
@@ -857,22 +942,7 @@ export default function localHistory(pi: ExtensionAPI) {
 			skipped: [],
 		});
 		await history.enforceCaps();
-		await history.persist();
-		if (turn.endLeafId && ctx.sessionManager.getEntry(turn.endLeafId)) {
-			ownNavInFlight = true;
-			try {
-				const nav = await ctx.navigateTree(turn.endLeafId);
-				if (nav?.cancelled) {
-					ctx.ui.notify("Files restored, but conversation navigation was cancelled.", "warning");
-					return;
-				}
-			} catch {
-				ctx.ui.notify("Files restored, but conversation navigation was cancelled.", "warning");
-				return;
-			} finally {
-				ownNavInFlight = false;
-			}
-		}
+		if (await history.persist()) await sweepUnreferencedBackups(history);
 		ctx.ui.notify(`Redid turn: ${describeFiles(turn, result)}.`, "info");
 	}
 

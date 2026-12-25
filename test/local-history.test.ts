@@ -13,6 +13,7 @@ import { test } from "node:test";
 import {
 	SessionHistory,
 	applyStoredFiles,
+	describeFiles,
 	emptyIndex,
 	findLastNonPromptId,
 	findNextPromptId,
@@ -396,6 +397,114 @@ test("load/persist round-trip keeps stacks", async () => {
 	}
 });
 
+test("failed second edit to same path keeps the turn before-image", async () => {
+	const root = await tempRoot();
+	try {
+		const ws = join(root, "ws");
+		await mkdir(ws, { recursive: true });
+		const file = join(ws, "a.txt");
+		await writeFile(file, "v1");
+		const h = new SessionHistory(join(root, "side"));
+		await h.beginCall("c1", file);
+		await writeFile(file, "v2");
+		await h.endCall("c1", false);
+		// Later edit in the same turn fails: it must not drop c1's capture.
+		await h.beginCall("c2", file);
+		await h.endCall("c2", true);
+		const turn = await h.seal("u", "e");
+		assert.equal(turn.files.length, 1);
+		assert.ok(turn.files[0].backup);
+		await applyStoredFiles(h, turn.files);
+		assert.equal(await readFile(file, "utf8"), "v1");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("parallel edit calls share one capture and drop only when all fail", async () => {
+	const root = await tempRoot();
+	try {
+		const ws = join(root, "ws");
+		await mkdir(ws, { recursive: true });
+		const file = join(ws, "a.txt");
+
+		// One failure arrives while a successful sibling is still active.
+		await writeFile(file, "v1");
+		const h = new SessionHistory(join(root, "side-ok"));
+		await h.beginCall("c1", file);
+		await h.beginCall("c2", file);
+		await h.endCall("c2", true);
+		await writeFile(file, "v2");
+		await h.endCall("c1", false);
+		const okTurn = await h.seal("u", "e");
+		assert.equal(okTurn.files.length, 1);
+		await applyStoredFiles(h, okTurn.files);
+		assert.equal(await readFile(file, "utf8"), "v1");
+
+		// Both fail: the capture is dropped and its backup removed.
+		await writeFile(file, "v3");
+		const h2 = new SessionHistory(join(root, "side-fail"));
+		await h2.beginCall("c1", file);
+		await h2.beginCall("c2", file);
+		await h2.endCall("c1", true);
+		assert.equal(h2.pendingCount, 1); // kept while c2 is still active
+		await h2.endCall("c2", true);
+		assert.equal(h2.pendingCount, 0);
+		const failTurn = await h2.seal("u", "e");
+		assert.equal(failTurn.files.length, 0);
+		assert.deepEqual((await readdir(h2.dir)).filter((n) => n.endsWith(".bak")), []);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("clearAll drops undo + redo stacks and their backups", async () => {
+	const root = await tempRoot();
+	try {
+		const ws = join(root, "ws");
+		await mkdir(ws, { recursive: true });
+		const file = join(ws, "a.txt");
+		await writeFile(file, "v1");
+		const h = new SessionHistory(join(root, "side"));
+		await h.beginCall("c1", file);
+		await writeFile(file, "v2");
+		await h.endCall("c1", false);
+		await h.seal("u1", "e1");
+		await h.beginCall("c2", file);
+		await writeFile(file, "v3");
+		await h.endCall("c2", false);
+		const turn2 = await h.seal("u2", "e2");
+		// Move turn2 into redo so both stacks are populated.
+		h.popUndo();
+		h.pushRedo(turn2);
+		await h.persist();
+		assert.equal((await readdir(h.dir)).filter((n) => n.endsWith(".bak")).length, 2);
+		await h.clearAll();
+		assert.equal(h.undo.length, 0);
+		assert.equal(h.redo.length, 0);
+		assert.deepEqual((await readdir(h.dir)).filter((n) => n.endsWith(".bak")), []);
+		const reloaded = new SessionHistory(h.dir);
+		await reloaded.load();
+		assert.equal(reloaded.undo.length, 0);
+		assert.equal(reloaded.redo.length, 0);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("describeFiles counts a skipped file once", () => {
+	const turn = {
+		id: "t",
+		userMsgId: "u",
+		endLeafId: "e",
+		sealedAt: "",
+		files: [{ path: "/big.bin", backup: null, existed: true, bytes: 0 }],
+		skipped: ["/big.bin"],
+	};
+	const msg = describeFiles(turn, { restored: 0, missing: 0, skipped: 1 });
+	assert.match(msg, /^1 file not tracked/);
+});
+
 test("event wiring: tool_call -> tool_result -> settled seals one step with anchors", async () => {
 	const { default: localHistory } = await import("../extensions/local-history.ts");
 	const root = await tempRoot();
@@ -437,18 +546,26 @@ test("event wiring: tool_call -> tool_result -> settled seals one step with anch
 		} as never;
 		await run("session_start", { type: "session_start" }, eventCtx);
 		// Failed tool: capture dropped, nothing dirty.
-		await run("tool_call", { toolName: "edit", input: { path: "a.txt" } }, eventCtx);
+		await run(
+			"tool_call",
+			{ toolName: "edit", toolCallId: "call-1", input: { path: "a.txt" } },
+			eventCtx,
+		);
 		await run(
 			"tool_result",
-			{ toolName: "edit", input: { path: "a.txt" }, isError: true, content: [] },
+			{ toolName: "edit", toolCallId: "call-1", input: { path: "a.txt" }, isError: true, content: [] },
 			eventCtx,
 		);
 		// Successful edit, then settled seals exactly one step.
-		await run("tool_call", { toolName: "edit", input: { path: "a.txt" } }, eventCtx);
+		await run(
+			"tool_call",
+			{ toolName: "edit", toolCallId: "call-2", input: { path: "a.txt" } },
+			eventCtx,
+		);
 		await writeFile(file, "v2");
 		await run(
 			"tool_result",
-			{ toolName: "edit", input: { path: "a.txt" }, isError: false, content: [] },
+			{ toolName: "edit", toolCallId: "call-2", input: { path: "a.txt" }, isError: false, content: [] },
 			eventCtx,
 		);
 		// Settling twice without new writes seals a second (conversation-only) step.
@@ -456,12 +573,24 @@ test("event wiring: tool_call -> tool_result -> settled seals one step with anch
 		await run("agent_settled", { type: "agent_settled" }, eventCtx);
 		const notifies: string[] = [];
 		const navTargets: string[] = [];
+		const navOptions: Array<{ summarize?: boolean } | undefined> = [];
+		const historyDir = sessionDirFor(sessionId, sessionDir);
+		const assertNoUnreferencedBackups = async () => {
+			const parsed = JSON.parse(await readFile(join(historyDir, "index.json"), "utf8"));
+			const referenced = new Set<string>();
+			for (const turn of [...parsed.undo, ...parsed.redo]) {
+				for (const f of turn.files) if (f.backup) referenced.add(f.backup);
+			}
+			const baks = (await readdir(historyDir)).filter((n) => n.endsWith(".bak"));
+			assert.deepEqual(baks.sort(), [...referenced].sort());
+		};
 		const cmdCtx = {
 			...(eventCtx as object),
 			waitForIdle: async () => undefined,
 			isIdle: () => true,
-			navigateTree: async (targetId: string) => {
+			navigateTree: async (targetId: string, options?: { summarize?: boolean }) => {
 				navTargets.push(targetId);
+				navOptions.push(options);
 				// Mirror real pi: user-message targets emit their parent leaf
 				// (agent-session navigateTree retargets prompts to parentId).
 				const target = branch.find((e) => e.id === targetId) as { parentId?: string } | undefined;
@@ -474,37 +603,53 @@ test("event wiring: tool_call -> tool_result -> settled seals one step with anch
 		// Undo the empty step first (conversation-only), then the file step.
 		await commands.get("undo")!.handler("", cmdCtx);
 		assert.equal(navTargets.pop(), "u1");
+		assert.deepEqual(navOptions.pop(), { summarize: false });
 		await commands.get("undo")!.handler("", cmdCtx);
 		assert.equal(await readFile(file, "utf8"), "v1");
+		await assertNoUnreferencedBackups();
 		// Redo restores v2.
 		await commands.get("redo")!.handler("", cmdCtx);
 		assert.equal(await readFile(file, "utf8"), "v2");
-		// Foreign tree navigation clears the redo stack.
-		await commands.get("undo")!.handler("", cmdCtx);
-		assert.equal(await readFile(file, "utf8"), "v1");
+		await assertNoUnreferencedBackups();
+		// Foreign tree navigation drops both stacks (undo + redo).
 		await run("session_tree", { type: "session_tree", newLeafId: "u1", oldLeafId: "a1" }, eventCtx);
-		const before = notifies.length;
+		let before = notifies.length;
+		await commands.get("undo")!.handler("", cmdCtx);
+		assert.equal(notifies.length, before + 1);
+		assert.match(notifies[notifies.length - 1], /Nothing to undo/);
+		assert.equal(await readFile(file, "utf8"), "v2");
+		before = notifies.length;
 		await commands.get("redo")!.handler("", cmdCtx);
 		assert.equal(notifies.length, before + 1);
 		assert.match(notifies[notifies.length - 1], /Nothing to redo/);
-		// Cancelled navigation warns instead of claiming a move; files stay restored.
 		// Seed a fresh file step so the undo stack is non-empty.
-		await run("tool_call", { toolName: "edit", input: { path: "a.txt" } }, eventCtx);
+		await run(
+			"tool_call",
+			{ toolName: "edit", toolCallId: "call-3", input: { path: "a.txt" } },
+			eventCtx,
+		);
 		await writeFile(file, "v3");
 		await run(
 			"tool_result",
-			{ toolName: "edit", input: { path: "a.txt" }, isError: false, content: [] },
+			{ toolName: "edit", toolCallId: "call-3", input: { path: "a.txt" }, isError: false, content: [] },
 			eventCtx,
 		);
 		await run("agent_settled", { type: "agent_settled" }, eventCtx);
+		// Cancelled navigation leaves files and history untouched.
 		const cancelledCtx = {
 			...(cmdCtx as object),
 			navigateTree: async () => ({ cancelled: true }),
 		} as never;
 		const warnCount = notifies.length;
 		await commands.get("undo")!.handler("", cancelledCtx);
-		assert.match(notifies[notifies.length - 1], /navigation was cancelled/);
+		assert.match(notifies[notifies.length - 1], /Undo cancelled/);
 		assert.equal(notifies.length, warnCount + 1);
+		assert.equal(await readFile(file, "utf8"), "v3");
+		// Retrying the same undo succeeds because the step was not consumed.
+		await commands.get("undo")!.handler("", cmdCtx);
+		assert.equal(await readFile(file, "utf8"), "v2");
+		assert.match(notifies[notifies.length - 1], /Undid last turn: 1 file restored/);
+		await assertNoUnreferencedBackups();
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
