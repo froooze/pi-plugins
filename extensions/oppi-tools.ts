@@ -27,7 +27,7 @@
  *   PI_OPPI_TOOLS=off|0|false       disable all overrides
  *   PI_BASH_TIMEOUT=<seconds>       default bash timeout (300)
  *   PI_MAX_OUTPUT_CHARS=<chars>     bash output cap (12000)
- *   PI_BASH_OUTPUT_DIR=<dir>        full-output directory (<tmp>/pi-bash-output)
+ *   PI_BASH_OUTPUT_DIR=<dir>        full-output directory (<tmp>/pi-bash-output; old logs pruned)
  */
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -38,7 +38,9 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
+	readSync,
 	readdirSync,
+	statSync,
 	unlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -301,10 +303,211 @@ function buildShellEnv(ctx: any): NodeJS.ProcessEnv {
 
 let runCounter = 0;
 
+/** Never read more than this from a single command output file. */
+const MAX_OUTPUT_READ_BYTES = 8 * 1024 * 1024;
+/** Read the whole file for normal commands up to this floor / 4x the display cap. */
+const MIN_PREVIEW_READ_BYTES = 64 * 1024;
+/** Saved full-output logs older than this are pruned. */
+export const OUTPUT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+/** Total saved full-output bytes kept in one output directory. */
+export const OUTPUT_DIR_MAX_BYTES = 200 * 1024 * 1024;
+/** Never size-prune files touched this recently (a command may still be writing). */
+const OUTPUT_PROTECT_MS = 5 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+const lastPruneAt = new Map<string, number>();
+
+function readFdRange(fd: number, position: number, length: number): string {
+	if (length <= 0) return "";
+	const chunks: Buffer[] = [];
+	let remaining = length;
+	let offset = position;
+	while (remaining > 0) {
+		const size = Math.min(remaining, 64 * 1024);
+		const buf = Buffer.allocUnsafe(size);
+		let n = 0;
+		try {
+			n = readSync(fd, buf, 0, size, offset);
+		} catch {
+			break;
+		}
+		if (n <= 0) break;
+		chunks.push(n === size ? buf : buf.subarray(0, n));
+		remaining -= n;
+		offset += n;
+	}
+	return Buffer.concat(chunks).toString("utf8");
+}
+
+interface OutputPreview {
+	head: string;
+	tail: string;
+	bounded: boolean;
+	totalBytes: number;
+}
+
+/**
+ * Read at most MAX_OUTPUT_READ_BYTES from a command log. Outputs that could
+ * actually be displayed in full are read whole; oversized logs only get a
+ * bounded head/tail preview (the full log stays on disk for the model to grep).
+ */
+function readOutputBounded(path: string, maxOutputChars: number): OutputPreview {
+	let totalBytes = 0;
+	try {
+		totalBytes = statSync(path).size;
+	} catch {
+		return { head: "", tail: "", bounded: false, totalBytes: 0 };
+	}
+	const softLimit = Math.min(
+		Math.max(maxOutputChars * 4 + 4096, MIN_PREVIEW_READ_BYTES),
+		MAX_OUTPUT_READ_BYTES,
+	);
+	if (totalBytes <= softLimit) {
+		try {
+			return { head: readFileSync(path, "utf8"), tail: "", bounded: false, totalBytes };
+		} catch {
+			return { head: "", tail: "", bounded: false, totalBytes };
+		}
+	}
+
+	const headChars = Math.ceil(maxOutputChars / 3);
+	const tailChars = Math.max(0, maxOutputChars - headChars);
+	const maxHeadBytes = Math.min(
+		Math.max(headChars * 4 + 1024, 4096),
+		Math.floor(MAX_OUTPUT_READ_BYTES / 2),
+	);
+	const maxTailBytes = Math.min(
+		Math.max(tailChars * 4 + 1024, 4096),
+		MAX_OUTPUT_READ_BYTES - maxHeadBytes,
+	);
+	const headBytes = Math.min(maxHeadBytes, Math.floor(totalBytes / 2));
+	const tailBytes = Math.min(maxTailBytes, totalBytes - headBytes);
+
+	let head = "";
+	let tail = "";
+	try {
+		const fd = openSync(path, "r");
+		try {
+			head = readFdRange(fd, 0, headBytes);
+			tail = readFdRange(fd, totalBytes - tailBytes, tailBytes);
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		// Keep whatever was read; the full log is still on disk.
+	}
+	return { head, tail, bounded: true, totalBytes };
+}
+
+function formatBoundedOutput(preview: OutputPreview, limit: number, fullPath: string | undefined): string {
+	const headText = collapseCarriageReturns(preview.head);
+	const tailText = collapseCarriageReturns(preview.tail);
+	const headBudget = Math.floor(limit / 3);
+	const tailBudget = Math.max(0, limit - headBudget);
+	let head = headText.slice(0, headBudget);
+	const lastNewline = head.lastIndexOf("\n");
+	if (lastNewline >= headBudget / 2) head = head.slice(0, lastNewline + 1);
+	let tail = tailBudget > 0 ? tailText.slice(-tailBudget) : "";
+	const firstNewline = tail.indexOf("\n");
+	if (firstNewline !== -1 && firstNewline < tailBudget / 2) tail = tail.slice(firstNewline + 1);
+	const where = fullPath
+		? ` Full output (${preview.totalBytes} bytes): ${fullPath}. Search it with grep -n PATTERN ${fullPath}, or print a range with sed -n 'START,ENDp' ${fullPath}.`
+		: "";
+	const marker = `[... output truncated (${preview.totalBytes} bytes total).${where} ...]\n`;
+	return head + (head === "" || head.endsWith("\n") ? "" : "\n") + marker + tail;
+}
+
+/** Move a large log to its durable `.full.log` path; returns the path still available. */
+function saveFullOutput(outputFile: string): string {
+	const snapshot = outputFile.replace(/\.log$/, ".full.log");
+	try {
+		copyFileSync(outputFile, snapshot); // snapshot: background jobs may still append to the original
+		try {
+			unlinkSync(outputFile);
+		} catch {}
+		return snapshot;
+	} catch {
+		return outputFile;
+	}
+}
+
+export interface PruneOutputDirOptions {
+	now?: number;
+	maxAgeMs?: number;
+	maxBytes?: number;
+	protectMs?: number;
+}
+
+export interface PruneOutputDirResult {
+	removed: number;
+	bytesFreed: number;
+}
+
+/** Remove old `run-*.log` files and enforce a total-size cap in an output directory. */
+export function pruneOutputDir(dir: string, options: PruneOutputDirOptions = {}): PruneOutputDirResult {
+	const now = options.now ?? Date.now();
+	const maxAgeMs = options.maxAgeMs ?? OUTPUT_RETENTION_MS;
+	const maxBytes = options.maxBytes ?? OUTPUT_DIR_MAX_BYTES;
+	const protectMs = options.protectMs ?? OUTPUT_PROTECT_MS;
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return { removed: 0, bytesFreed: 0 };
+	}
+	const files: { path: string; size: number; mtimeMs: number }[] = [];
+	for (const name of names) {
+		if (!/^run-.*\.log$/.test(name)) continue;
+		const path = join(dir, name);
+		try {
+			const stat = statSync(path);
+			if (!stat.isFile()) continue;
+			files.push({ path, size: stat.size, mtimeMs: stat.mtimeMs });
+		} catch {
+			// File vanished between readdir and stat.
+		}
+	}
+	files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+	const remove = new Set<string>();
+	let liveBytes = 0;
+	for (const file of files) {
+		if (now - file.mtimeMs > maxAgeMs) remove.add(file.path);
+		else liveBytes += file.size;
+	}
+	for (const file of files) {
+		if (liveBytes <= maxBytes) break;
+		if (remove.has(file.path) || now - file.mtimeMs < protectMs) continue;
+		remove.add(file.path);
+		liveBytes -= file.size;
+	}
+	let removed = 0;
+	let bytesFreed = 0;
+	for (const file of files) {
+		if (!remove.has(file.path)) continue;
+		try {
+			unlinkSync(file.path);
+			removed++;
+			bytesFreed += file.size;
+		} catch {
+			// Another process may have pruned it first.
+		}
+	}
+	return { removed, bytesFreed };
+}
+
+function maybePruneOutputDir(dir: string): void {
+	const now = Date.now();
+	const last = lastPruneAt.get(dir) ?? 0;
+	if (now - last < PRUNE_INTERVAL_MS) return;
+	lastPruneAt.set(dir, now);
+	pruneOutputDir(dir, { now });
+}
+
 export interface ShellRunOptions {
 	timeoutS: number;
 	outputDir: string;
 	killGraceMs: number;
+	/** Displayed output cap; bounds how much of the log is read into memory. */
+	maxOutputChars?: number;
 	signal?: AbortSignal;
 	env?: NodeJS.ProcessEnv;
 	shellPath?: string;
@@ -316,13 +519,19 @@ export interface ShellRunResult {
 	timedOut: boolean;
 	aborted: boolean;
 	seconds: number;
+	/** Full output when small; head+tail preview when oversized (`outputBounded`). */
 	output: string;
+	outputHead: string;
+	outputTail: string;
+	outputBounded: boolean;
+	outputBytes: number;
 	outputFile: string;
 }
 
 export async function runShell(command: string, cwd: string, options: ShellRunOptions): Promise<ShellRunResult> {
 	if (options.signal?.aborted) throw new Error("Command aborted");
 	mkdirSync(options.outputDir, { recursive: true });
+	maybePruneOutputDir(options.outputDir);
 	const outputFile = join(
 		options.outputDir,
 		`run-${process.pid}-${++runCounter}-${randomBytes(4).toString("hex")}.log`,
@@ -399,18 +608,19 @@ export async function runShell(command: string, cwd: string, options: ShellRunOp
 
 	try {
 		const { code, sig } = await done;
-		let output = "";
-		try {
-			// Only what was written up to now: background jobs may keep appending.
-			output = readFileSync(outputFile, "utf8");
-		} catch {}
+		// Only what was written up to now: background jobs may keep appending.
+		const preview = readOutputBounded(outputFile, options.maxOutputChars ?? 12_000);
 		return {
 			exitCode: code,
 			signal: sig,
 			timedOut,
 			aborted,
 			seconds: (Date.now() - started) / 1000,
-			output,
+			output: preview.bounded ? `${preview.head}\n${preview.tail}` : preview.head,
+			outputHead: preview.head,
+			outputTail: preview.tail,
+			outputBounded: preview.bounded,
+			outputBytes: preview.totalBytes,
 			outputFile,
 		};
 	} catch (error) {
@@ -459,30 +669,32 @@ export function makeBashTool(cwd: string, config: OppiToolsConfig = loadConfig()
 				timeoutS,
 				outputDir: config.outputDir,
 				killGraceMs: config.killGraceMs,
+				maxOutputChars: config.maxOutputChars,
 				signal: abort,
 				env: buildShellEnv(ctx),
 				shellPath: settings.shellPath,
 			});
 
-			let output = collapseCarriageReturns(run.output);
+			let output: string;
 			let fullPath: string | undefined;
-			if (output.length > config.maxOutputChars) {
-				const snapshot = run.outputFile.replace(/\.log$/, ".full.log");
-				try {
-					copyFileSync(run.outputFile, snapshot); // snapshot: background jobs may still append to the original
-					fullPath = snapshot;
+			if (run.outputBounded) {
+				fullPath = saveFullOutput(run.outputFile);
+				output = formatBoundedOutput(
+					{ head: run.outputHead, tail: run.outputTail, bounded: true, totalBytes: run.outputBytes },
+					config.maxOutputChars,
+					fullPath,
+				);
+			} else {
+				output = collapseCarriageReturns(run.output);
+				if (output.length > config.maxOutputChars) {
+					fullPath = saveFullOutput(run.outputFile);
+					output = truncateMiddle(output, config.maxOutputChars, fullPath).text;
+				} else {
 					try {
 						unlinkSync(run.outputFile);
 					} catch {}
-				} catch {
-					fullPath = run.outputFile;
 				}
-			} else {
-				try {
-					unlinkSync(run.outputFile);
-				} catch {}
 			}
-			output = truncateMiddle(output, config.maxOutputChars, fullPath).text;
 
 			const notes: string[] = [];
 			if (run.aborted) notes.push("[command aborted]");

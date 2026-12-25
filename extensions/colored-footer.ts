@@ -20,6 +20,56 @@ function formatCwd(cwd: string): string {
 	return insideHome ? (relativeCwd === "" ? "~" : `~${sep}${relativeCwd}`) : cwd;
 }
 
+export interface UsageStats {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	latestCacheHitRate: number | undefined;
+}
+
+/** Sum token/cost usage over the session branch; exported for tests. */
+export function collectUsageStats(entries: Iterable<unknown>): UsageStats {
+	const stats: UsageStats = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		cost: 0,
+		latestCacheHitRate: undefined,
+	};
+	for (const entry of entries) {
+		const item = entry as { type?: string; message?: AssistantMessage & { role?: string } };
+		if (item.type !== "message" || !item.message) continue;
+		const message = item.message as AssistantMessage & {
+			role?: string;
+			usage?: {
+				input: number;
+				output: number;
+				cacheRead: number;
+				cacheWrite: number;
+				cost: { total: number };
+			};
+		};
+		if (!message.usage) continue;
+
+		stats.input += message.usage.input;
+		stats.output += message.usage.output;
+		stats.cacheRead += message.usage.cacheRead;
+		stats.cacheWrite += message.usage.cacheWrite;
+		stats.cost += message.usage.cost.total;
+
+		if (message.role === "assistant") {
+			const promptTokens =
+				message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
+			stats.latestCacheHitRate =
+				promptTokens > 0 ? (message.usage.cacheRead / promptTokens) * 100 : undefined;
+		}
+	}
+	return stats;
+}
+
 function formatTokens(count: number): string {
 	if (count < 1000) return count.toString();
 	if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
@@ -34,50 +84,31 @@ export default function coloredFooter(pi: ExtensionAPI) {
 
 		ctx.ui.setFooter((tui, theme, footerData) => {
 			const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
+			// Totals only change when the branch leaf changes; cache them by leaf
+			// id so a streaming redraw does not rescan the whole session per frame.
+			let cachedLeafId: string | null | undefined;
+			let cachedUsage: UsageStats | undefined;
+			const usageStats = (): UsageStats => {
+				let leafId: string | null | undefined;
+				try {
+					leafId = ctx.sessionManager.getLeafId();
+				} catch {
+					leafId = undefined;
+				}
+				if (cachedUsage && leafId !== undefined && leafId === cachedLeafId) return cachedUsage;
+				const computed = collectUsageStats(ctx.sessionManager.getBranch());
+				if (leafId !== undefined) {
+					cachedLeafId = leafId;
+					cachedUsage = computed;
+				}
+				return computed;
+			};
 
 			return {
 				dispose: unsubscribe,
 				invalidate() {},
 				render(width: number): string[] {
-					let input = 0;
-					let output = 0;
-					let cacheRead = 0;
-					let cacheWrite = 0;
-					let cost = 0;
-					let latestCacheHitRate: number | undefined;
-
-					for (const entry of ctx.sessionManager.getBranch()) {
-						if (entry.type !== "message") continue;
-						const message = entry.message as AssistantMessage & {
-							role: string;
-						usage?: {
-								input: number;
-								output: number;
-								cacheRead: number;
-								cacheWrite: number;
-								cost: { total: number };
-							};
-						};
-						if (!message.usage) continue;
-
-						input += message.usage.input;
-						output += message.usage.output;
-						cacheRead += message.usage.cacheRead;
-						cacheWrite += message.usage.cacheWrite;
-						cost += message.usage.cost.total;
-
-						if (message.role === "assistant") {
-							const promptTokens =
-								message.usage.input +
-								message.usage.cacheRead +
-								message.usage.cacheWrite;
-							latestCacheHitRate =
-								promptTokens > 0
-									? (message.usage.cacheRead / promptTokens) * 100
-									: undefined;
-						}
-					}
-
+					const { input, output, cacheRead, cacheWrite, cost, latestCacheHitRate } = usageStats();
 					const stats: string[] = [];
 					if (input) stats.push(theme.fg("success", `↑${formatTokens(input)}`));
 					if (output) stats.push(theme.fg("error", `↓${formatTokens(output)}`));

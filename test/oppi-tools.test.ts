@@ -4,7 +4,7 @@
  * Run: node --experimental-strip-types --no-warnings --test test/oppi-tools.test.ts
  */
 import { strict as assert } from "node:assert";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -21,6 +21,7 @@ import {
 	makeBashTool,
 	makeEditTool,
 	makeWriteTool,
+	pruneOutputDir,
 	truncateMiddle,
 	type OppiToolsConfig,
 } from "../extensions/oppi-tools.ts";
@@ -252,6 +253,74 @@ test("bash timeout stops the foreground but leaves background jobs running", asy
 				process.kill(pid, "SIGKILL");
 			} catch {}
 		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("bash override bounds huge output reads and saves the full log", async () => {
+	const dir = tempDir();
+	try {
+		const config = testConfig(dir, { maxOutputChars: 200 });
+		const tool = makeBashTool(dir, config);
+		const result = await tool.execute(
+			"b5",
+			{ command: "node -e 'for (let i = 1; i <= 20000; i++) console.log(`line-${i}`)'" },
+			undefined,
+			undefined,
+			{ cwd: dir },
+		);
+		assert.equal(result.isError, false);
+		const text = result.content[0].text as string;
+		assert.match(text, /line-1\n/);
+		assert.match(text, /line-20000/);
+		assert.match(text, /output truncated \(\d+ bytes total\)/);
+		assert.ok(text.length < 1_000, `displayed output should stay bounded, got ${text.length}`);
+		const fullPath = result.details?.fullOutputPath as string;
+		assert.ok(fullPath, "full output path stored for bounded output");
+		const full = readFileSync(fullPath, "utf8");
+		assert.match(full, /line-1\n/);
+		assert.match(full, /line-20000\n/);
+		assert.ok(full.length > 100_000, "full log should hold all output");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("pruneOutputDir removes old logs, ignores unrelated files and enforces the size cap", () => {
+	const dir = tempDir();
+	try {
+		const out = join(dir, "out");
+		mkdirSync(out, { recursive: true });
+		const now = 1_000_000_000_000;
+		const old = join(out, "run-1-old.log");
+		const oldFull = join(out, "run-2-old.full.log");
+		const mid = join(out, "run-3-mid.log");
+		const fresh = join(out, "run-4-fresh.log");
+		const unrelated = join(out, "notes.txt");
+		writeFileSync(old, "a".repeat(100));
+		writeFileSync(oldFull, "b".repeat(100));
+		writeFileSync(mid, "c".repeat(100));
+		writeFileSync(fresh, "d".repeat(100));
+		writeFileSync(unrelated, "keep");
+		const oldTime = (now - 8 * 24 * 60 * 60 * 1000) / 1000;
+		const midTime = (now - 60 * 60 * 1000) / 1000;
+		const freshTime = now / 1000;
+		utimesSync(old, oldTime, oldTime);
+		utimesSync(oldFull, oldTime, oldTime);
+		utimesSync(mid, midTime, midTime);
+		utimesSync(fresh, freshTime, freshTime);
+		utimesSync(unrelated, oldTime, oldTime);
+
+		const byAge = pruneOutputDir(out, { now });
+		assert.equal(byAge.removed, 2, "two >7-day logs removed");
+		assert.equal(byAge.bytesFreed, 200);
+		assert.equal(readFileSync(unrelated, "utf8"), "keep");
+
+		const bySize = pruneOutputDir(out, { now, maxBytes: 100, maxAgeMs: 30 * 24 * 60 * 60 * 1000, protectMs: 0 });
+		assert.equal(bySize.removed, 1, "oldest remaining log removed to satisfy cap");
+		assert.equal(bySize.bytesFreed, 100);
+		assert.equal(readFileSync(fresh, "utf8"), "d".repeat(100), "newest log kept");
+	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
