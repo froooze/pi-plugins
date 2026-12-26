@@ -193,4 +193,7 @@ test("settings-defaults.json agrees with the code constants for every target", (
 	assert.equal(targets["pi-fff"]?.backfill?.enableHomeDirScanning, false);
 	assert.equal(targets["pi-fff"]?.env?.enableFsRootScanning, "FFF_ENABLE_ROOT_SCAN");
 	assert.equal(targets["pi-fff"]?.env?.enableHomeDirScanning, "FFF_ENABLE_HOME_SCAN");
+
+	// rpiv-todo
+	assert.equal(targets["rpiv-todo"]?.backfill?.maxWidgetLines, 5);
 });

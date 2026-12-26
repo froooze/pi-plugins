@@ -26,7 +26,8 @@
  * Command: `/settings-defaults` shows every target and its effective values.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	type SkippedPath,
@@ -83,6 +84,21 @@ export default function settingsDefaults(pi: ExtensionAPI): void {
 	});
 }
 
+/** Resolve rpiv-todo's config file the same way rpiv-todo itself does. */
+function rpivTodoConfigPath(): string {
+	const home = process.env.HOME || homedir();
+	const legacy = join(home, ".config", "rpiv-todo", "config.json");
+	const raw = process.env.XDG_CONFIG_HOME?.trim();
+	if (!raw) return legacy;
+	let base = raw;
+	if (base === "~") base = home;
+	else if (base.startsWith("~/")) base = join(home, base.slice(2));
+	if (!isAbsolute(base)) return legacy;
+	const xdgPath = join(base, "rpiv-todo", "config.json");
+	if (existsSync(xdgPath)) return xdgPath;
+	return existsSync(legacy) ? legacy : xdgPath;
+}
+
 /** Known target ids → the machine-local file they map to. Unknown ids are ignored. */
 function targetPath(id: string): string | undefined {
 	const dir = process.env.PI_CODING_AGENT_DIR?.trim() || getAgentDir();
@@ -93,6 +109,8 @@ function targetPath(id: string): string | undefined {
 			return join(dir, "pi-blackhole", "pi-blackhole-config.json");
 		case "pi-fff":
 			return join(dir, "pi-fff.json");
+		case "rpiv-todo":
+			return rpivTodoConfigPath();
 		default:
 			return undefined;
 	}

@@ -33,6 +33,11 @@
         "enableFsRootScanning": "FFF_ENABLE_ROOT_SCAN",
         "enableHomeDirScanning": "FFF_ENABLE_HOME_SCAN"
       }
+    },
+    "rpiv-todo": {
+      "backfill": {
+        "maxWidgetLines": 5
+      }
     }
   }
 }
