@@ -1,28 +1,25 @@
 {
   "alt+1": {
-    "provider": "opencode",
-    "model": "space-bunny-free",
-    "label": "Space Bunny",
-    "thinking": "medium"
+    "provider": "opencode-go",
+    "model": "deepseek-v4.1-flash",
+    "label": "DeepSeek V4.1 Flash",
+    "thinking": "low"
   },
   "alt+2": {
     "provider": "opencode-go",
-    "model": "glm-5.3-flash",
+    "model": "hy4-flash",
+    "label": "Hy4.1 Flash",
     "thinking": "high"
   },
   "alt+3": {
     "provider": "opencode-go",
-    "model": "deepseek-v4.1-flash",
-    "thinking": "low"
+    "model": "mimo-v2.6-flash",
+    "label": "MiMo-V2.6-Flash"
   },
   "alt+4": {
-    "provider": "openai-codex",
-    "model": "gpt-5.6-luna",
-    "thinking": "medium"
-  },
-  "alt+5": {
-    "provider": "opencode",
-    "model": "mimo-v2.6-flash-free",
-    "label": "MiMo v2.6 Flash"
+    "provider": "opencode-go",
+    "model": "glm-5.3-flash",
+    "label": "GLM-5.3-Flash",
+    "thinking": "high"
   }
 }

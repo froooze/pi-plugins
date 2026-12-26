@@ -75,12 +75,31 @@ test("parse: rejects malformed bindings", () => {
 	);
 });
 
-test("bundled config ships alt+5 bound to opencode/mimo-v2.6-flash-free", () => {
+test("bundled config binds alt+1..4 to the opencode-go flash models", () => {
 	const bindings = parseModelBindings(JSON.parse(readFileSync(bundledFile, "utf8")), bundledFile);
-	assert.deepEqual(bindings["alt+5"], {
-		provider: "opencode",
-		model: "mimo-v2.6-flash-free",
-		thinking: undefined,
-		label: "MiMo v2.6 Flash",
+	assert.deepEqual(bindings["alt+1"], {
+		provider: "opencode-go",
+		model: "deepseek-v4.1-flash",
+		thinking: "low",
+		label: "DeepSeek V4.1 Flash",
 	});
+	assert.deepEqual(bindings["alt+2"], {
+		provider: "opencode-go",
+		model: "hy4-flash",
+		thinking: "high",
+		label: "Hy4.1 Flash",
+	});
+	assert.deepEqual(bindings["alt+3"], {
+		provider: "opencode-go",
+		model: "mimo-v2.6-flash",
+		thinking: undefined,
+		label: "MiMo-V2.6-Flash",
+	});
+	assert.deepEqual(bindings["alt+4"], {
+		provider: "opencode-go",
+		model: "glm-5.3-flash",
+		thinking: "high",
+		label: "GLM-5.3-Flash",
+	});
+	assert.deepEqual(Object.keys(bindings).sort(), ["alt+1", "alt+2", "alt+3", "alt+4"]);
 });
