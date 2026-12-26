@@ -201,9 +201,9 @@ Fork this repo to build your own collection, then:
 
 ## 💖 Support
 
-If you sign up for [Opencode](https://opencode.ai/go?ref=43N85PD5D7), please consider using my referral link — it helps fund ongoing development at no extra cost to you:
+If you'd like to support ongoing development, consider trying [Opencode](https://opencode.ai):
 
-👉 https://opencode.ai/go?ref=43N85PD5D7
+👉 https://opencode.ai
 
 ## 📄 License
 
