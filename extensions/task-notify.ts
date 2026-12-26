@@ -25,6 +25,13 @@
  * - Windows: PowerShell via `-EncodedCommand` (UTF-16LE base64) using the
  *            WinRT Windows.UI.Notifications toast API, so quoting cannot break.
  *
+ * A completion sound plays alongside the toast (preset `"complete"` by
+ * default). Available presets: complete, message, bell, warning, error, plus
+ * `"off"` and a custom audio file path. Linux tries `canberra-gtk-play -i <id>`,
+ * then `paplay`/`pw-play`/`ffplay` on the matching freedesktop sound-theme
+ * file; macOS uses `afplay`; Windows uses
+ * `[System.Media.SystemSounds]::<name>.Play()`. Sound failures are silent.
+ *
  * Desktop coverage — the Linux path is protocol-level, not X11-specific. It
  * talks the freedesktop `org.freedesktop.Notifications` D-Bus service, which
  * is exactly what KDE Plasma (including Plasma Wayland / KWin), GNOME,
@@ -62,12 +69,14 @@
  *   "notifyOn": "both",        // "both" | "complete" | "error" | "off"
  *   "includeDuration": true,   // append the "· 1m 23s" duration segment
  *   "includeSourcePath": true, // append the "· ~/BTS/Git/pi-plugins" segment
- *   "minDurationMs": 0         // skip runs shorter than this
+ *   "minDurationMs": 0,        // skip runs shorter than this
+ *   "sound": "complete"        // complete|message|bell|warning|error|off|/path/to/audio
  * }
  *
- * Command: `/notify [status|test|on|off]` — `status` prints the resolved
- * backend chain, `test` fires a toast so you can confirm delivery (useful on a
- * new KDE Wayland machine) and names the backend that succeeded.
+ * Command: `/notify [status|test|on|off|sound <option>]` — `status` prints the
+ * resolved backend chains, `test` fires a toast + sound so you can confirm
+ * delivery (useful on a new KDE Wayland machine) and names the backend that
+ * succeeded. `sound` with no argument lists the current choice and options.
  *
  * TUI-only: headless/print/RPC sessions have no desktop to notify.
  */
@@ -88,6 +97,8 @@ import {
 export type NotifyOutcome = "complete" | "error" | "aborted";
 export type NotifyPlatform = "linux" | "darwin" | "win32";
 export type NotifyOn = "both" | "complete" | "error" | "off";
+export type NotifySoundPreset = "complete" | "message" | "bell" | "warning" | "error";
+export type NotifySound = NotifySoundPreset | "off" | (string & {});
 
 export interface NotifyMessage {
 	title: string;
@@ -105,6 +116,7 @@ export interface NotifyConfig {
 	includeDuration: boolean;
 	includeSourcePath: boolean;
 	minDurationMs: number;
+	sound: NotifySound;
 }
 
 const CONFIG_FILE_NAME = "task-notify.json";
@@ -112,6 +124,52 @@ const APP_NAME = "pi";
 const MAX_FIELD_LEN = 200;
 /** How long the toast stays on screen, in milliseconds. */
 export const NOTIFY_EXPIRE_MS = 5000;
+/** Freedesktop sound-theme directory used by the Linux audio fallbacks. */
+export const FREEDESKTOP_SOUND_DIR = "/usr/share/sounds/freedesktop/stereo";
+/** Default freedesktop sound-theme file used by the Linux audio fallbacks. */
+export const FREEDESKTOP_COMPLETE_SOUND = `${FREEDESKTOP_SOUND_DIR}/complete.oga`;
+
+export const SOUND_PRESETS = ["complete", "message", "bell", "warning", "error"] as const;
+
+export interface SoundPresetSpec {
+	/** freedesktop canberra event id (also the theme file basename). */
+	id: string;
+	/** freedesktop theme file name under FREEDESKTOP_SOUND_DIR. */
+	file: string;
+	/** macOS system sound file under /System/Library/Sounds. */
+	darwin: string;
+	/** Windows SystemSounds member name. */
+	windows: "Asterisk" | "Beep" | "Exclamation" | "Hand" | "Question";
+}
+
+const SOUND_SPECS: Record<NotifySoundPreset, SoundPresetSpec> = {
+	complete: { id: "complete", file: "complete.oga", darwin: "Glass.aiff", windows: "Asterisk" },
+	message: { id: "message", file: "message.oga", darwin: "Ping.aiff", windows: "Asterisk" },
+	bell: { id: "bell", file: "bell.oga", darwin: "Tink.aiff", windows: "Beep" },
+	warning: { id: "dialog-warning", file: "dialog-warning.oga", darwin: "Basso.aiff", windows: "Exclamation" },
+	error: { id: "dialog-error", file: "dialog-error.oga", darwin: "Sosumi.aiff", windows: "Hand" },
+};
+
+export function isSoundPreset(value: string): value is NotifySoundPreset {
+	return (SOUND_PRESETS as readonly string[]).includes(value);
+}
+
+function normalizeSoundValue(value: unknown): NotifySound | undefined {
+	if (value === false) return "off";
+	if (value === true) return "complete";
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	if (!trimmed) return undefined;
+	const lower = trimmed.toLowerCase();
+	if (lower === "off" || lower === "none" || lower === "false" || lower === "0") return "off";
+	if (lower === "on" || lower === "true" || lower === "1") return "complete";
+	if (isSoundPreset(lower)) return lower;
+	// Custom audio file path.
+	if (trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../") || trimmed.startsWith("~/")) {
+		return trimmed;
+	}
+	return undefined;
+}
 
 export const DEFAULTS: NotifyConfig = {
 	enabled: true,
@@ -119,6 +177,7 @@ export const DEFAULTS: NotifyConfig = {
 	includeDuration: true,
 	includeSourcePath: true,
 	minDurationMs: 0,
+	sound: "complete",
 };
 
 /** Outcome of a settled run from its final assistant `stopReason`. */
@@ -319,6 +378,55 @@ export function buildNotifyCommands(
 	}
 }
 
+/** PowerShell script playing a Windows system sound or a custom WAV path. */
+export function powershellSoundCommand(sound: NotifySound = "complete"): NotifyCommand {
+	let play: string;
+	if (isSoundPreset(sound)) {
+		play = `[System.Media.SystemSounds]::${SOUND_SPECS[sound].windows}.Play()`;
+	} else if (sound === "off") {
+		play = "";
+	} else {
+		const path = sound.replace(/^~(?=\/)/, homedir());
+		play = `(New-Object System.Media.SoundPlayer '${path.replace(/'/g, "''")}').PlaySync()`;
+	}
+	const script = ["$ErrorActionPreference = 'Stop'", play].filter(Boolean).join("; ");
+	const encoded = Buffer.from(script, "utf16le").toString("base64");
+	return { command: "powershell", args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded] };
+}
+
+/** Ordered audio-player attempts for a platform + selected sound. Failures are silent. */
+export function buildSoundCommands(
+	platform: NotifyPlatform,
+	sound: NotifySound = "complete",
+): NotifyCommand[] {
+	if (sound === "off") return [];
+	const preset = isSoundPreset(sound) ? SOUND_SPECS[sound] : undefined;
+	const customPath = preset ? undefined : sound.replace(/^~(?=\/)/, homedir());
+
+	switch (platform) {
+		case "darwin":
+			return [
+				{
+					command: "afplay",
+					args: [preset ? `/System/Library/Sounds/${preset.darwin}` : customPath!],
+				},
+			];
+		case "win32":
+			return [powershellSoundCommand(sound)];
+		default: {
+			const filePath = preset ? `${FREEDESKTOP_SOUND_DIR}/${preset.file}` : customPath!;
+			const commands: NotifyCommand[] = [];
+			if (preset) commands.push({ command: "canberra-gtk-play", args: ["-i", preset.id] });
+			commands.push(
+				{ command: "paplay", args: [filePath] },
+				{ command: "pw-play", args: [filePath] },
+				{ command: "ffplay", args: ["-nodisp", "-autoexit", "-loglevel", "quiet", filePath] },
+			);
+			return commands;
+		}
+	}
+}
+
 /**
  * Human-readable backend chain for the current platform, e.g.
  * "notify-send → gdbus" on Linux (X11 *and* Wayland, incl. KDE Plasma).
@@ -328,6 +436,15 @@ export function describeNotifyBackends(platform: NotifyPlatform = process.platfo
 	return buildNotifyCommands(platform, { title: "probe", body: "probe" })
 		.map((candidate) => candidate.command)
 		.join(" → ");
+}
+
+/** Human-readable sound player chain for `/notify status`, e.g. "canberra-gtk-play → paplay → …". */
+export function describeSoundBackends(
+	platform: NotifyPlatform = process.platform as NotifyPlatform,
+	sound: NotifySound = "complete",
+): string {
+	const commands = buildSoundCommands(platform, sound);
+	return commands.length === 0 ? "off" : commands.map((candidate) => candidate.command).join(" → ");
 }
 
 /** Normalize a parsed JSON value into a config; corrupt input yields defaults. */
@@ -349,6 +466,8 @@ export function parseConfig(raw: unknown): NotifyConfig {
 	if (typeof record.minDurationMs === "number" && Number.isInteger(record.minDurationMs) && record.minDurationMs >= 0) {
 		config.minDurationMs = record.minDurationMs;
 	}
+	const sound = normalizeSoundValue(record.sound);
+	if (sound !== undefined) config.sound = sound;
 	return config;
 }
 
@@ -409,6 +528,28 @@ async function deliver(pi: ExtensionAPI, ctx: ExtensionContext, message: NotifyM
 	return null;
 }
 
+/**
+ * Play the completion sound through the first working platform player. Sound
+ * is best-effort and never throws into the settled event.
+ */
+async function playSound(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	sound: NotifySound,
+): Promise<string | null> {
+	if (isNotificationSuppressed() || sound === "off") return null;
+	const platform = process.platform as NotifyPlatform;
+	for (const candidate of buildSoundCommands(platform, sound)) {
+		try {
+			const result = await pi.exec(candidate.command, candidate.args, { cwd: ctx.cwd, timeout: 3000 });
+			if (result.code === 0) return candidate.command;
+		} catch {
+			// Missing binary or spawn failure: try the next candidate.
+		}
+	}
+	return null;
+}
+
 function sessionId(ctx: ExtensionContext): string | undefined {
 	try {
 		return ctx.sessionManager.getSessionId() || undefined;
@@ -449,10 +590,11 @@ export default function taskNotify(pi: ExtensionAPI) {
 			const elapsedMs = started === undefined ? undefined : Date.now() - started;
 			if (elapsedMs !== undefined && elapsedMs < config.minDurationMs) return;
 
-			await deliver(pi, ctx, {
+			const used = await deliver(pi, ctx, {
 				title: buildTitle(sessionName(ctx), ctx.cwd),
 				body: buildBody(config, outcome, elapsedMs, ctx.cwd, homedir()),
 			});
+			if (used && config.sound !== "off") await playSound(pi, ctx, config.sound);
 		} catch {
 			// A missed notification is harmless; never break the settled event.
 		}
@@ -464,14 +606,33 @@ export default function taskNotify(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("notify", {
-		description: "Desktop completion notifications: /notify [status|test|on|off]",
+		description: "Desktop completion notifications: /notify [status|test|on|off|sound <option>]",
 		handler: async (args, ctx: ExtensionCommandContext) => {
-			const sub = args.trim().toLowerCase();
+			const raw = args.trim();
+			const sub = raw.toLowerCase();
 			const config = loadConfig();
 
 			if (sub === "on" || sub === "off") {
 				saveConfig({ ...config, enabled: sub === "on" });
 				ctx.ui.notify(`task-notify: ${sub === "on" ? "enabled" : "disabled"}.`, "info");
+				return;
+			}
+
+			if (sub === "sound" || sub.startsWith("sound ")) {
+				// Keep original case for custom file paths; presets/off are normalized below.
+				const choice = sub === "sound" ? "" : raw.slice("sound ".length).trim();
+				const options = `${SOUND_PRESETS.join(", ")}, off, or an audio file path`;
+				if (!choice) {
+					ctx.ui.notify(`task-notify: sound=${config.sound} (options: ${options}).`, "info");
+					return;
+				}
+				const normalized = normalizeSoundValue(choice);
+				if (normalized === undefined) {
+					ctx.ui.notify(`task-notify: unknown sound "${choice}". Options: ${options}.`, "error");
+					return;
+				}
+				saveConfig({ ...config, sound: normalized });
+				ctx.ui.notify(`task-notify: sound=${normalized}.`, "info");
 				return;
 			}
 
@@ -481,9 +642,10 @@ export default function taskNotify(pi: ExtensionAPI) {
 					title: buildTitle(sessionName(ctx), ctx.cwd),
 					body: ["Test notification", sourcePath].filter(Boolean).join(" · "),
 				});
+				const soundUsed = used && config.sound !== "off" ? await playSound(pi, ctx, config.sound) : null;
 				ctx.ui.notify(
 					used
-						? `task-notify: test notification sent via ${used}.`
+						? `task-notify: test notification sent via ${used}${config.sound !== "off" ? `, sound ${soundUsed ?? "unavailable"} (${config.sound})` : ""}.`
 						: `task-notify: no notifier available (tried ${describeNotifyBackends()}).`,
 					used ? "info" : "warning",
 				);
@@ -496,8 +658,10 @@ export default function taskNotify(pi: ExtensionAPI) {
 			ctx.ui.notify(
 				`task-notify: ${config.enabled ? "enabled" : "disabled"}, notifyOn=${config.notifyOn}, ` +
 					`duration=${config.includeDuration ? "on" : "off"}, ` +
-					`source=${config.includeSourcePath ? "on" : "off"}, min=${config.minDurationMs}ms${suppressed}. ` +
-					`Backends: ${describeNotifyBackends()}. Config: ${configPath()}. TUI-only.`,
+					`source=${config.includeSourcePath ? "on" : "off"}, min=${config.minDurationMs}ms, ` +
+					`sound=${config.sound}${suppressed}. ` +
+					`Backends: ${describeNotifyBackends()}; sound: ${describeSoundBackends(process.platform as NotifyPlatform, config.sound)}. ` +
+					`Config: ${configPath()}. TUI-only.`,
 				"info",
 			);
 		},

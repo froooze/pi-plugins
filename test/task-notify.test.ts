@@ -9,10 +9,13 @@ import { test } from "node:test";
 import {
 	buildBody,
 	buildNotifyCommands,
+	buildSoundCommands,
 	buildTitle,
 	classifyStopReason,
 	DEFAULTS,
 	describeNotifyBackends,
+	describeSoundBackends,
+	FREEDESKTOP_COMPLETE_SOUND,
 	formatDuration,
 	formatSourcePath,
 	isNotificationSuppressed,
@@ -20,6 +23,7 @@ import {
 	NOTIFY_EXPIRE_MS,
 	parseConfig,
 	powershellNotifyCommand,
+	powershellSoundCommand,
 	sanitizeText,
 	shouldNotifyOutcome,
 	xmlEscape,
@@ -182,6 +186,74 @@ test("buildNotifyCommands: darwin escapes quotes/backslashes in AppleScript", ()
 	assert.match(cmds[0].args[1], /c\\\\d/);
 });
 
+test("buildSoundCommands: linux tries canberra then freedesktop file players", () => {
+	const cmds = buildSoundCommands("linux");
+	assert.deepEqual(
+		cmds.map((c) => c.command),
+		["canberra-gtk-play", "paplay", "pw-play", "ffplay"],
+	);
+	assert.deepEqual(cmds[0].args, ["-i", "complete"]);
+	assert.equal(FREEDESKTOP_COMPLETE_SOUND, "/usr/share/sounds/freedesktop/stereo/complete.oga");
+	for (const cmd of cmds.slice(1)) assert.ok(cmd.args.includes(FREEDESKTOP_COMPLETE_SOUND));
+});
+
+test("buildSoundCommands: presets select different theme sounds", () => {
+	const message = buildSoundCommands("linux", "message");
+	assert.deepEqual(message[0].args, ["-i", "message"]);
+	assert.ok(message[1].args[0]!.endsWith("/message.oga"));
+
+	const warning = buildSoundCommands("linux", "warning");
+	assert.deepEqual(warning[0].args, ["-i", "dialog-warning"]);
+	assert.ok(warning[1].args[0]!.endsWith("/dialog-warning.oga"));
+
+	const darwin = buildSoundCommands("darwin", "error");
+	assert.equal(darwin[0].args[0], "/System/Library/Sounds/Sosumi.aiff");
+
+	const win = buildSoundCommands("win32", "warning");
+	const decoded = Buffer.from(win[0].args[win[0].args.length - 1], "base64").toString("utf16le");
+	assert.match(decoded, /SystemSounds\]::Exclamation\.Play\(\)/);
+});
+
+test("buildSoundCommands: off disables, custom path uses the selected file", () => {
+	assert.deepEqual(buildSoundCommands("linux", "off"), []);
+	assert.equal(describeSoundBackends("linux", "off"), "off");
+
+	const customLinux = buildSoundCommands("linux", "/tmp/ding.wav");
+	assert.deepEqual(customLinux.map((c) => c.command), ["paplay", "pw-play", "ffplay"]);
+	assert.equal(customLinux[0].args[0], "/tmp/ding.wav");
+
+	const customMac = buildSoundCommands("darwin", "/tmp/ding.wav");
+	assert.deepEqual(customMac[0], { command: "afplay", args: ["/tmp/ding.wav"] });
+
+	const customWin = buildSoundCommands("win32", "C:/sounds/ding.wav");
+	const decoded = Buffer.from(customWin[0].args[customWin[0].args.length - 1], "base64").toString("utf16le");
+	assert.match(decoded, /SoundPlayer/);
+	assert.match(decoded, /C:\/sounds\/ding\.wav/);
+});
+
+test("buildSoundCommands: darwin uses afplay and win32 uses SystemSounds", () => {
+	const mac = buildSoundCommands("darwin");
+	assert.equal(mac.length, 1);
+	assert.equal(mac[0].command, "afplay");
+	assert.ok(mac[0].args[0]!.endsWith(".aiff"));
+
+	const win = buildSoundCommands("win32");
+	assert.equal(win.length, 1);
+	assert.equal(win[0].command, "powershell");
+	const decoded = Buffer.from(win[0].args[win[0].args.length - 1], "base64").toString("utf16le");
+	assert.match(decoded, /SystemSounds\]::Asterisk\.Play\(\)/);
+
+	const direct = powershellSoundCommand();
+	assert.equal(direct.command, "powershell");
+});
+
+test("describeSoundBackends names the platform sound chain", () => {
+	assert.equal(describeSoundBackends("linux"), "canberra-gtk-play → paplay → pw-play → ffplay");
+	assert.equal(describeSoundBackends("linux", "bell"), "canberra-gtk-play → paplay → pw-play → ffplay");
+	assert.equal(describeSoundBackends("darwin"), "afplay");
+	assert.equal(describeSoundBackends("win32"), "powershell");
+});
+
 test("buildNotifyCommands: win32 uses powershell -EncodedCommand with UTF-16LE base64", () => {
 	const cmds = buildNotifyCommands("win32", { title: "Ti", body: "Bo" });
 	assert.equal(cmds.length, 1);
@@ -242,6 +314,7 @@ test("parseConfig: applies valid fields and rejects invalid ones", () => {
 			includeDuration: false,
 			includeSourcePath: false,
 			minDurationMs: 5000,
+			sound: "warning",
 		}),
 		{
 			enabled: false,
@@ -249,12 +322,22 @@ test("parseConfig: applies valid fields and rejects invalid ones", () => {
 			includeDuration: false,
 			includeSourcePath: false,
 			minDurationMs: 5000,
+			sound: "warning",
 		},
 	);
 	assert.deepEqual(parseConfig({ notifyOn: "bogus" }), DEFAULTS);
 	assert.deepEqual(parseConfig({ minDurationMs: -1 }), DEFAULTS);
 	assert.deepEqual(parseConfig({ minDurationMs: 1.5 }), DEFAULTS);
 	assert.deepEqual(parseConfig({ enabled: "yes" }), DEFAULTS);
+	assert.deepEqual(parseConfig({ sound: "no" }), DEFAULTS);
+	assert.equal(DEFAULTS.sound, "complete");
+	// Backward compatibility with the old boolean sound field.
+	assert.equal(parseConfig({ sound: true }).sound, "complete");
+	assert.equal(parseConfig({ sound: false }).sound, "off");
+	assert.equal(parseConfig({ sound: "bell" }).sound, "bell");
+	assert.equal(parseConfig({ sound: "none" }).sound, "off");
+	assert.equal(parseConfig({ sound: "/tmp/ding.wav" }).sound, "/tmp/ding.wav");
+	assert.equal(parseConfig({ sound: "/tmp/Ding.WAV" }).sound, "/tmp/Ding.WAV");
 });
 
 test("isNotificationSuppressed: PI_TASK_NOTIFY and PI_NOTIFICATIONS opt-outs", () => {
