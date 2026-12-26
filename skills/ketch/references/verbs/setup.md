@@ -14,7 +14,7 @@ On older ketch versions without `doctor`, configured-state detection is imperfec
 
 ## Flow
 
-1. **Read** (read-only): `ketch config` and `ketch browser status`. Note the effective backend per surface.
+1. **Read** (read-only): `ketch config`, `playwright --version`, and `playwright install --dry-run firefox`. Note the effective backend per surface.
 2. **Probe** each surface in play — `ketch doctor --json` when available; on older versions, one cheap read-only call each:
 
    | Surface | Probe | Healthy | Needs setup | Unreachable |
@@ -23,10 +23,10 @@ On older ketch versions without `doctor`, configured-state detection is imperfec
    | code | `ketch code "test" -l 1` | exit 0 | exit 5 | exit 4 |
    | docs | `ketch docs --resolve "react" -l 1` | exit 0 | exit 5 | exit 4 |
    | scrape | `ketch scrape https://example.com --max-chars 200` | exit 0 | — | exit 4 |
-   | browser | `ketch browser status` | `status: ok` | not configured | — |
+   | playwright firefox | `playwright --version`; `playwright install --dry-run firefox` (check the listed install location exists) | exit 0 + location present | Playwright or Firefox missing | — |
 
    Exit 4 means reachability (instance down, network, rate limit), not configuration — investigate before proposing any `config set`.
-3. **Propose.** State per surface: current state, what you recommend changing, what you will *not* touch because its probe is healthy, and the exact commands. Then wait. No `config set`, `browser install`, or `docker run` before an explicit yes.
+3. **Propose.** State per surface: current state, what you recommend changing, what you will *not* touch because its probe is healthy, and the exact commands. Then wait. No `config set`, `npm install`, `playwright install`, or `docker run` before an explicit yes.
 4. **Apply** exactly the confirmed commands, nothing extra.
 5. **Verify.** Re-run the probe for each changed surface; report exit code / error prefix.
 
@@ -77,7 +77,7 @@ On older ketch versions without `doctor`, configured-state detection is imperfec
 
 - **code:** `grepapp` is the default and keyless — a healthy probe means leave it alone. `sourcegraph` is keyless too (`sourcegraph_url` can point at another instance). `github` needs auth by any of: `gh auth login`, `$GITHUB_TOKEN`, or `ketch config set github_token <tok>`.
 - **docs:** `context7` needs a free key: `ketch config set context7_api_key <key>`. The `local` backend is planned but unimplemented — selecting it is `[precondition]` / exit 5, not a bug in your call.
-- **browser** (JS-rendered pages): check `ketch browser status`. Either point at an installed binary — `ketch config set browser <binary>` — or download Chromium with `ketch browser install`. Both are mutations: propose, confirm.
+- **Playwright Firefox** (pi bundle, JS-rendered pages): ketch's own browser path is Chromium-only; the bundled sidecar `scripts/ketch-render.mjs` renders with Playwright Firefox and pipes HTML into `ketch extract`. Check `playwright --version` and that `playwright install --dry-run firefox` reports an installed location. If the CLI is missing, propose `npm install -g playwright` then `playwright install firefox`; if only Firefox is missing, propose `playwright install firefox`. Same propose-then-confirm rule; `/ketch setup` offers this as a browser option and asks before installing.
 
 ---
 

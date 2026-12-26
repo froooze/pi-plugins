@@ -22,11 +22,16 @@
  *        the 3-line `~/.local/bin/ketch` wrapper (real binary parked at
  *        `~/.local/libexec/ketch-bin`); a healthy raw run changes nothing.
  *        Windows is skipped: no wrapper (shebang), zip extraction manual.
- *     3. optional API-key entry for a short curated list — the key goes from
+ *     3. optional browser rendering — ketch's own browser path is Chromium-only
+ *        (rod/CDP), so this bundle uses the Playwright Firefox sidecar
+ *        (`skills/ketch/scripts/ketch-render.mjs`). When Playwright or its
+ *        Firefox build is missing, ask before running `npm install -g
+ *        playwright` / `playwright install firefox`.
+ *     4. optional API-key entry for a short curated list — the key goes from
  *        `ctx.ui.input` straight into a spawned `ketch config set` argv. It
  *        never passes through the model context or the session transcript;
  *        only the child process argv (brief, single-user host) sees it.
- *     4. final `ketch doctor --json` — upstream's own step 5: confirm the
+ *     5. final `ketch doctor --json` — upstream's own step 5: confirm the
  *        config resolves after every mutation.
  * - `session_start` — filesystem-only PATH probe (no spawn, no network).
  *   Missing binary → one warning per install: `missingNotified` latches until
@@ -65,6 +70,8 @@ const BIN_NAME = IS_WINDOWS ? "ketch.exe" : "ketch";
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DOCTOR_TIMEOUT_MS = 60_000;
 const INSTALL_TIMEOUT_MS = 120_000;
+const BROWSER_INSTALL_TIMEOUT_MS = 180_000;
+const PLAYWRIGHT_BIN = IS_WINDOWS ? "playwright.cmd" : "playwright";
 /** Cap captured child output so a runaway binary cannot bloat the session. */
 const MAX_OUTPUT_BYTES = 1 << 20;
 
@@ -80,12 +87,15 @@ export type DoctorSummary = {
 };
 export type SetupConfig = { enabled: boolean; missingNotified: boolean };
 export type RunResult = { code: number | null; stdout: string; stderr: string; timedOut: boolean };
+export type PlaywrightFirefoxState = "ok" | "cli_missing" | "browser_missing" | "unknown";
+export type PlaywrightFirefoxStatus = { state: PlaywrightFirefoxState; location?: string; detail?: string };
 export type StatusInput = {
 	binPath?: string;
 	version?: Record<string, unknown>;
 	config?: Record<string, unknown>;
 	summary?: DoctorSummary;
 	doctorExit?: number | null;
+	playwrightFirefox?: PlaywrightFirefoxStatus;
 };
 
 /* ------------------------------------------------------------------ pure */
@@ -180,6 +190,29 @@ export function resolveKetchPath(pathEnv: string | undefined = process.env.PATH,
 	return undefined;
 }
 
+/** First `playwright` on PATH (fs probe only). */
+export function resolvePlaywrightPath(pathEnv: string | undefined = process.env.PATH): string | undefined {
+	return resolveKetchPath(pathEnv, PLAYWRIGHT_BIN);
+}
+
+/** Parse the `Install location:` line from `playwright install --dry-run <browser>`. */
+export function parsePlaywrightInstallLocation(text: string): string | undefined {
+	const match = /^\s*Install location:\s*(.+?)\s*$/m.exec(text);
+	return match?.[1];
+}
+
+/** Executable path inside a Playwright Firefox install directory. */
+export function firefoxExecutablePath(installDir: string, platform: string = process.platform): string {
+	if (platform === "win32") return join(installDir, "firefox", "firefox.exe");
+	if (platform === "darwin") return join(installDir, "firefox", "Nightly.app", "Contents", "MacOS", "firefox");
+	return join(installDir, "firefox", "firefox");
+}
+
+/** Commands needed to make the Playwright Firefox sidecar usable. */
+export function playwrightSetupCommands(cliInstalled: boolean): string[] {
+	return cliInstalled ? ["playwright install firefox"] : ["npm install -g playwright", "playwright install firefox"];
+}
+
 /** Config merge: corrupt/absent file → defaults, explicit values win. */
 export function mergeConfig(raw: unknown): SetupConfig {
 	const cfg: SetupConfig = { enabled: true, missingNotified: false };
@@ -232,6 +265,14 @@ export function buildStatusLines(i: StatusInput): string[] {
 			.filter(([k, v]) => isFlag(k) && v === true)
 			.map(([k]) => k.replace(/_(key|token)_set$/, ""));
 		lines.push(set.length > 0 ? `keys set: ${set.join(", ")}` : "keys set: none (keyless auto chain active)");
+	}
+
+	const pw = i.playwrightFirefox;
+	if (pw) {
+		if (pw.state === "ok") lines.push(`playwright firefox: ok${pw.location ? ` (${pw.location})` : ""}`);
+		else if (pw.state === "cli_missing") lines.push("playwright firefox: Playwright CLI not found — /ketch setup");
+		else if (pw.state === "browser_missing") lines.push("playwright firefox: Firefox not installed — /ketch setup");
+		else lines.push(`playwright firefox: unknown${pw.detail ? ` — ${truncate(pw.detail, 90)}` : ""}`);
 	}
 
 	const s = i.summary;
@@ -350,6 +391,19 @@ async function ketchDoctor(bin: string): Promise<{ summary: DoctorSummary; exit:
 		parsed = undefined;
 	}
 	return { summary: summarizeDoctor(parsed), exit: r.code };
+}
+
+async function checkPlaywrightFirefox(): Promise<PlaywrightFirefoxStatus> {
+	const cli = resolvePlaywrightPath();
+	if (!cli) return { state: "cli_missing" };
+	const r = await run(cli, ["install", "--dry-run", "firefox"], { timeoutMs: DOCTOR_TIMEOUT_MS });
+	if (r.code !== 0) {
+		return { state: "unknown", detail: (r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 160) };
+	}
+	const location = parsePlaywrightInstallLocation(r.stdout);
+	if (!location) return { state: "unknown", detail: "could not parse install location" };
+	if (!existsSync(firefoxExecutablePath(location))) return { state: "browser_missing", location };
+	return { state: "ok", location };
 }
 
 function writableDir(dir: string): boolean {
@@ -505,6 +559,52 @@ async function keyEntryLoop(ctx: ExtensionCommandContext, bin: string): Promise<
 	}
 }
 
+async function setupPlaywrightFirefox(ctx: ExtensionCommandContext, initial: PlaywrightFirefoxStatus): Promise<void> {
+	if (initial.state === "ok") {
+		ctx.ui.notify(`ketch setup: Playwright Firefox already installed${initial.location ? ` at ${initial.location}` : ""}`, "info");
+		return;
+	}
+	const commands = playwrightSetupCommands(initial.state !== "cli_missing");
+	const proceed = await ctx.ui.confirm(
+		"ketch setup — Playwright Firefox",
+		`Playwright Firefox is not fully set up (${initial.state}).\nRun:\n${commands.map((c) => `  ${c}`).join("\n")}\n\n(npm global install + browser download; network required)`,
+	);
+	if (!proceed) return;
+	if (initial.state === "cli_missing") {
+		const npm = IS_WINDOWS ? "npm.cmd" : "npm";
+		const r = await run(npm, ["install", "-g", "playwright"], { timeoutMs: INSTALL_TIMEOUT_MS });
+		if (r.code !== 0) {
+			ctx.ui.notify(`ketch setup: npm install -g playwright failed — ${r.stderr.trim().slice(0, 200) || `exit ${r.code}`}`, "error");
+			return;
+		}
+		ctx.ui.notify("ketch setup: Playwright installed", "info");
+	}
+	const cli = resolvePlaywrightPath();
+	if (!cli) {
+		ctx.ui.notify("ketch setup: playwright still not on PATH — open a new shell or check npm global bin PATH", "warning");
+		return;
+	}
+	const r = await run(cli, ["install", "firefox"], { timeoutMs: BROWSER_INSTALL_TIMEOUT_MS });
+	if (r.code !== 0) {
+		ctx.ui.notify(`ketch setup: playwright install firefox failed — ${r.stderr.trim().slice(0, 200) || `exit ${r.code}`}`, "error");
+		return;
+	}
+	const after = await checkPlaywrightFirefox();
+	if (after.state === "ok") {
+		ctx.ui.notify(`ketch setup: Playwright Firefox ready${after.location ? ` at ${after.location}` : ""}`, "info");
+	} else {
+		ctx.ui.notify(`ketch setup: Playwright Firefox still not ready (${after.state})${after.detail ? ` — ${after.detail}` : ""}`, "warning");
+	}
+}
+
+async function browserSetupStep(ctx: ExtensionCommandContext): Promise<void> {
+	const current = await checkPlaywrightFirefox();
+	const pwLabel = current.state === "ok" ? "Playwright Firefox (already installed)" : "Playwright Firefox (install Playwright + Firefox)";
+	const choice = await ctx.ui.select("Browser rendering for JS-rendered pages (optional)", [pwLabel, "Skip"]);
+	if (!choice || choice === "Skip") return;
+	if (choice.startsWith("Playwright Firefox")) await setupPlaywrightFirefox(ctx, current);
+}
+
 /* ------------------------------------------------------------ commands */
 
 async function cmdStatus(ctx: ExtensionCommandContext): Promise<void> {
@@ -513,12 +613,13 @@ async function cmdStatus(ctx: ExtensionCommandContext): Promise<void> {
 		ctx.ui.notify("ketch not installed — run /ketch setup", "warning");
 		return;
 	}
-	const [version, config, doctor] = await Promise.all([
+	const [version, config, doctor, playwrightFirefox] = await Promise.all([
 		ketchJson(bin, ["version", "--json"]),
 		ketchJson(bin, ["config"]),
 		ketchDoctor(bin),
+		checkPlaywrightFirefox(),
 	]);
-	const lines = buildStatusLines({ binPath: bin, version, config, summary: doctor.summary, doctorExit: doctor.exit });
+	const lines = buildStatusLines({ binPath: bin, version, config, summary: doctor.summary, doctorExit: doctor.exit, playwrightFirefox });
 	const warn = doctor.exit === 5 || doctor.summary.blocking > 0;
 	ctx.ui.notify(`ketch\n${lines.join("\n")}`, warn ? "warning" : "info");
 }
@@ -570,14 +671,18 @@ async function cmdSetup(ctx: ExtensionCommandContext): Promise<void> {
 		ctx.ui.notify(`ketch setup: ketch version failed — ${(raw.stderr || `exit ${raw.code}`).trim().slice(0, 200)}`, "warning");
 	}
 
-	// 3. Optional keys (propose → consent → mutate; secrets bypass the model).
+	// 3. Optional browser rendering (Playwright Firefox sidecar).
+	await browserSetupStep(ctx);
+
+	// 4. Optional keys (propose → consent → mutate; secrets bypass the model).
 	await keyEntryLoop(ctx, bin);
 
-	// 4. Confirm everything resolves — upstream's step 5.
+	// 5. Confirm everything resolves — upstream's step 5.
 	ctx.ui.notify("ketch setup: running ketch doctor (up to a minute)…", "info");
 	const doctor = await ketchDoctor(bin);
 	const config = await ketchJson(bin, ["config"]);
-	const lines = buildStatusLines({ binPath: bin, config, summary: doctor.summary, doctorExit: doctor.exit });
+	const playwrightFirefox = await checkPlaywrightFirefox();
+	const lines = buildStatusLines({ binPath: bin, config, summary: doctor.summary, doctorExit: doctor.exit, playwrightFirefox });
 	ctx.ui.notify(`ketch setup done\n${lines.join("\n")}`, doctor.exit === 5 ? "warning" : "info");
 
 	const cfg = loadConfig();

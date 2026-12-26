@@ -210,8 +210,8 @@ answer `probability`) is the cheap variant when you only need a yes/no triage.
 ## When not to use it
 
 - **Operator actions stay CLI**: `config set`, `ketch config`, `cache`,
-  `browser install`, `crawl --background`/`status`/`stop`, `doctor`. They are
-  not in MCP by design, so they run through `bash` regardless.
+  `crawl --background`/`status`/`stop`, `doctor`. They are not in MCP by
+  design, so they run through `bash` regardless.
 - **One small call needs no script.** With `--exposure direct` the tools are
   declared to the model (and the first prompt waits for the server to connect),
   so a single `search` costs one round trip and needs no discovery step.

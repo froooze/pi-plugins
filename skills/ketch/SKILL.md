@@ -32,10 +32,22 @@ This copy is bundled by `pi-plugins` for the pi agent and adapted as follows:
   cache-disabled, and `ketch cache clear` fails. Pick one transport for
   research calls and stay in it; operator actions stay CLI either way.
 - **Operator commands exist in pi:** `/ketch` (status: version, active
-  backend, `ketch doctor` summary) and `/ketch setup` (install without a Go
-  toolchain — SHA-256-verified release download, Homebrew, or npm — plus
-  doctor review and API-key entry). Prefer `/ketch setup` over proposing raw
-  install commands.
+  backend, `ketch doctor` summary, Playwright Firefox availability) and
+  `/ketch setup` (install without a Go toolchain — SHA-256-verified release
+  download, Homebrew, or npm — plus browser rendering choice, doctor review
+  and API-key entry). Prefer `/ketch setup` over proposing raw install
+  commands.
+- **JS-rendered pages use the Playwright Firefox sidecar.** ketch's built-in
+  `browser` path is Chromium-only (Go rod/CDP), so this bundle replaces it
+  with the bundled sidecar `scripts/ketch-render.mjs`. It renders a URL with
+  Playwright Firefox and prints HTML to pipe into `ketch extract`; use it for
+  JS-heavy pages, when `force_browser` fails with `[precondition]`, or when a
+  page does not render over plain HTTP. The path is relative to this skill's
+  directory. If Playwright or Firefox is missing, it exits 5 with the install
+  commands; propose those exact commands and wait for operator confirmation
+  (`npm install -g playwright`, then `playwright install firefox`) — or run
+  `/ketch setup`, which offers to install them. The sidecar bypasses ketch's
+  cache, tags, and cookie jar.
 - **The binary may be a wrapper.** On hosts whose cgroup reports a 0/0 CPU
   quota, Go 1.25 binaries abort at startup (`procresize: invalid arg`);
   `/ketch setup` installs a 3-line `~/.local/bin/ketch` wrapper that pins
@@ -48,9 +60,10 @@ This copy is bundled by `pi-plugins` for the pi agent and adapted as follows:
   v0.18.0 binary, pi 0.99.2's `mcp`/`codemode` extensions, and a live
   `ketch mcp serve`): the two extraction-fidelity gotchas, the fetch-failure line
   in error situations, the stale-`--help` and crawl-link notes in
-  `references/surfaces.md`, the network-posture sentence in Scope, the pi MCP
-  bullets above, the Codemode transport section, and `references/codemode.md`.
-  Declared here so an upstream diff of this file stays explainable.
+  `references/surfaces.md`, the Playwright Firefox sidecar and its setup note,
+  the network-posture sentence in Scope, the pi MCP bullets above, the
+  Codemode transport section, and `references/codemode.md`. Declared here so
+  an upstream diff of this file stays explainable.
 
 ## Codemode transport in pi
 
@@ -91,7 +104,7 @@ The rule: **use the transport the operator gave you** — when both are live, ei
 
 `tag` is the one exception to the operator-action rule below: it changes local state but the agent is both writer and reader, so it is published over MCP as well as the CLI.
 
-Config discovery is CLI regardless of transport: `ketch config` prints effective settings and available backends as JSON; there is no config tool over MCP. Operator actions — `config set`, `cache`, `browser install`, `crawl --background`/`status`/`stop`, `doctor` — are deliberately not in MCP. They are always CLI.
+Config discovery is CLI regardless of transport: `ketch config` prints effective settings and available backends as JSON; there is no config tool over MCP. Operator actions — `config set`, `cache`, `crawl --background`/`status`/`stop`, `doctor` — are deliberately not in MCP. They are always CLI.
 
 ## Glossary
 
@@ -103,7 +116,7 @@ Use only these terms in ketch output.
 | **tag** | A label filed across surfaces: search hits, code hits, docs chunks, scraped pages, crawled pages. Not a research surface — it answers "what did I already find?", not "what is out there?" |
 | **transport** | How a surface is called: the CLI binary (default) or the optional MCP tools |
 | **backend** | The provider behind a surface: auto (default; a fallback chain, not a provider)/brave/ddg/searxng/exa/firecrawl/keenable/tavily/parallel/serpbase/degoog/serply/youcom (search), grepapp/sourcegraph/github (code), context7 (docs) |
-| **operator action** | A system-managing or diagnostic command — `config set`, `cache`, `browser install`, background crawls, `doctor` — CLI-only by design |
+| **operator action** | A system-managing or diagnostic command — `config set`, `cache`, background crawls, `doctor` — CLI-only by design |
 | **error prefix** | The stable class on every ketch error: CLI exit codes 2–6, mirrored as the bracketed prefix opening every MCP tool error — `[validation]`, `[not_found]`, `[upstream]`, `[precondition]`, `[cancelled]` |
 | **fan-out** | How many queries are searched and URLs scraped under one plan |
 | **token budget** | The per-call output bound: `max_chars`/`trim` on scrapes, `tokens` on docs, `limit`/`--minimal` on lists |
@@ -113,17 +126,17 @@ Use only these terms in ketch output.
 
 - Default: answer one question with one or two routed calls. Use the surface routing table, token budgets, and error control flow below.
 - `ketch research <question>`: deep multi-source research — search fan-out → scrape top hits → optional code/docs corroboration → synthesized, cited answer. Read `references/verbs/ketch-research.md`.
-- `ketch setup`: configure backends with the operator — probe current state, propose exact commands, mutate only on confirmation. Read `references/verbs/setup.md`. Enter this verb whenever any call returns `[precondition]` / exit 5. In pi, the interactive `/ketch setup` slash command offers the same flow as a wizard (install, doctor review, key entry).
+- `ketch setup`: configure backends with the operator — probe current state, propose exact commands, mutate only on confirmation. Read `references/verbs/setup.md`. Enter this verb whenever any call returns `[precondition]` / exit 5. In pi, the interactive `/ketch setup` slash command offers the same flow as a wizard (install, Playwright Firefox setup, doctor review, key entry).
 
 One question = one plan. Escalate a default run into `ketch research` when the first search shows the answer is contested, multi-part, or needs corroboration.
 
 ## Non-negotiable disciplines
 
-1. **Use the transport the operator gave you.** The CLI is the default; MCP tools in your list — or a `mcp__ketch` line in the `mcp_servers` section, or its tools reachable from a codemode script — mean the operator opted in — use them for research rather than shelling out around them. When both are live, either serves research calls, but stay on one for research: a running MCP server holds the page-cache lock for its whole lifetime (in pi: the session), so CLI scrapes then run uncached and `ketch cache clear` fails; operator actions — config, cache, browser, background crawls, doctor — are always CLI.
+1. **Use the transport the operator gave you.** The CLI is the default; MCP tools in your list — or a `mcp__ketch` line in the `mcp_servers` section, or its tools reachable from a codemode script — mean the operator opted in — use them for research rather than shelling out around them. When both are live, either serves research calls, but stay on one for research: a running MCP server holds the page-cache lock for its whole lifetime (in pi: the session), so CLI scrapes then run uncached and `ketch cache clear` fails; operator actions — config, cache, background crawls, doctor — are always CLI.
 2. **Bound every fetch.** `max_chars` 4000–8000 plus `trim` on any scrape of a page you have not seen — an unguarded page can cost ~25k tokens. Skipping the cap requires a stated one-line reason ("known ~200-word page").
 3. **Cite every claim.** A research synthesis without source URLs is not a deliverable.
 4. **Error prefixes are control flow.** Classify before reacting. Never retry `[validation]` or `[not_found]` unchanged.
-5. **Propose, then mutate.** `config set`, `browser install`, docker runs, installs — only after the operator confirms the exact command. Never touch a value that is already configured and working.
+5. **Propose, then mutate.** `config set`, `npm install`, `playwright install`, docker runs, installs — only after the operator confirms the exact command. Never touch a value that is already configured and working.
 6. **The binary outranks this file.** `ketch config` and `--help` are ground truth; where they disagree with a table here, trust the binary and flag the skill as drifted.
 
 ## Gold decision trace
@@ -235,6 +248,12 @@ Detail for each lives in `references/surfaces.md`.
 - `regexp` works on grepapp and sourcegraph only; github rejects it with a pointer to those backends.
 - Background crawls (`--background`, `status`, `stop`) are CLI-only; the MCP `crawl` is synchronous and capped.
 - The page cache (bbolt, 72h default TTL) is single-process: a live MCP server holds the lock for its whole lifetime — in pi, the whole session. CLI scrapes then run cache-disabled, `ketch cache clear` fails with `cannot open cache (may be in use by another process)`, and `ketch doctor` reports the cache as `locked by another process` with status still `ok`, so `/ketch` does not flag it. The server's own scrapes are cached normally. Clear the cache from a shell with no session running.
+- **Playwright Firefox fallback is a sidecar, not ketch config.** Render with
+  `node <skill-dir>/scripts/ketch-render.mjs <url> | ketch extract --url <url>
+  --max-chars 6000 --trim`. It bypasses ketch's cache, tags, cookie jar, and
+  `/llms.txt` probing; bound the extract output with `--max-chars 4000–8000` as
+  with any scrape. Missing Playwright or Firefox exits 5 — propose, confirm,
+  then install.
 - **Markdown extraction is lossy; `raw` is the fidelity path.** `<placeholder>` tokens vanish (`config set <provider>_api_key` → `config set \_api\_key`), every `_` is backslash-escaped, `text/plain` bodies collapse to one line, and XML sitemaps fabricate URLs. Treat commands copied out of scraped output as suspect: confirm them against `--help` or the `raw` bytes before running.
 - **crawl BFS discovers pages from links in extracted markdown**, and extraction strips site chrome — a page linked only from nav/footer is invisible at any `--depth`; enumerate generated sites with `--sitemap`.
 
@@ -262,6 +281,6 @@ Detail for each lives in `references/surfaces.md`.
 
 ## Scope
 
-In scope: the five research surfaces over both transports, the research and setup verbs, token budgets, error-prefix control flow, backend configuration. Out of scope: local or private codebase search (use repo tools), pages behind auth or paywalls, bulk archival crawling beyond the caps, browser automation beyond ketch's headless-rendering fallback. ketch performs no URL filtering — it fetches whatever URL it is given, including loopback and RFC1918 targets; give every fetch the posture you would give your own network access, and touch internal addresses only when the operator asked for them.
+In scope: the five research surfaces over both transports, the research and setup verbs, token budgets, error-prefix control flow, backend configuration. Out of scope: local or private codebase search (use repo tools), pages behind auth or paywalls, bulk archival crawling beyond the caps, browser automation beyond the bundled Playwright Firefox sidecar. ketch performs no URL filtering — it fetches whatever URL it is given, including loopback and RFC1918 targets; give every fetch the posture you would give your own network access, and touch internal addresses only when the operator asked for them.
 
 Bound every fetch; cite every claim.

@@ -59,7 +59,16 @@ The two transports expose the same options under different spellings. Both direc
 - Batch scrapes run concurrently (CLI default 5; MCP `concurrency` capped at 16). Per-URL failures come back as `results[].error` **inside a successful call** (`isError=false`; CLI `--json` returns an array) — check every entry.
 - `max_chars` truncates output and appends `[truncated]`. `trim` strips markdown syntax, keeps text (incompatible with `raw`). `--select`/`selector` extracts by CSS selector, skipping content selection — no match is `[not_found]` / exit 3. `raw` returns HTML instead of markdown.
 - **Markdown extraction is lossy; `raw` preserves bytes** (JSON carries them as `raw_html`). Verified on v0.18.0: angle-bracket placeholders are silently dropped — the manual's `ketch config set <provider>_api_key <key>` extracts as `ketch config set \_api\_key` (the source bytes are fine: HTML escapes them as `&lt;provider&gt;`, and llms-full.txt / manifest.json contain them literally) — every `_` comes back backslash-escaped, `text/plain` bodies collapse to a single line, and an XML sitemap glues `<loc>`+`<lastmod>` into a phantom URL that then 404s. Consequence: never copy commands out of scraped output without checking them against `--help`; fetch XML, plain text, or anything you will diff with `raw`.
-- JS-rendered pages: JS-shell detection falls back to the configured headless browser automatically, same output shape. `force_browser` skips detection and errors without a configured browser (`[precondition]`).
+- JS-rendered pages: ketch's own JS-shell detection only runs with a Chromium browser configured, and this bundle replaces that path with the Playwright Firefox sidecar. `force_browser` without a browser still returns `[precondition]` upstream; use the sidecar instead.
+- **Playwright Firefox sidecar (pi bundle).** Render JS-heavy pages with the bundled Playwright helper and pipe the HTML into `ketch extract`:
+
+  ```sh
+  SKILL_DIR=<directory containing SKILL.md>
+  node "$SKILL_DIR/scripts/ketch-render.mjs" "$URL" --timeout 30000 \
+    | ketch extract --url "$URL" --max-chars 6000 --trim
+  ```
+
+  The sidecar bypasses ketch's cache, tags, cookie jar, and llms.txt probing — bind output with `--max-chars`/`--trim` or ketch extract flags. Missing Playwright or Firefox exits 5 (`[precondition]`) and prints the exact install commands; propose and confirm them before running (`npm install -g playwright`, `playwright install firefox`).
 - Fetches are cached (see Cache below); `no_cache` bypasses.
 - Already hold the HTML? `curl -L <url> | ketch extract` runs the same structural extraction + markdown pipeline with no fetch, cache, or browser (CLI-only; supports `--url`, `--select`, `--trim`, `--max-chars`).
 

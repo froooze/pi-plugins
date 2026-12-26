@@ -13,15 +13,20 @@ import { fileURLToPath } from "node:url";
 import {
 	assetName,
 	buildStatusLines,
+	firefoxExecutablePath,
 	isProcresize,
 	mergeConfig,
 	parseChecksums,
+	parsePlaywrightInstallLocation,
+	playwrightSetupCommands,
 	resolveKetchPath,
+	resolvePlaywrightPath,
 	spawnEnv,
 	summarizeDoctor,
 	wrapperScript,
 	RELEASE_VERSION,
 } from "../extensions/ketch-setup.ts";
+import { parseArgs as parseRenderArgs } from "../skills/ketch/scripts/ketch-render.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -150,6 +155,65 @@ test("resolveKetchPath: first hit on PATH, undefined when absent", () => {
 	}
 });
 
+/* -------------------------------------------------- playwright firefox */
+
+test("parsePlaywrightInstallLocation: reads the Install location line", () => {
+	const sample = [
+		"Firefox 157.0 (playwright firefox v1555)",
+		"  Install location:    /home/u/.cache/ms-playwright/firefox-1555",
+		"  Download url:        https://example.invalid/firefox.zip",
+		"",
+		"FFmpeg (playwright ffmpeg v1013)",
+		"  Install location:    /home/u/.cache/ms-playwright/ffmpeg-1013",
+	].join("\n");
+	assert.equal(parsePlaywrightInstallLocation(sample), "/home/u/.cache/ms-playwright/firefox-1555");
+	assert.equal(parsePlaywrightInstallLocation("no location here"), undefined);
+});
+
+test("firefoxExecutablePath: platform layouts", () => {
+	assert.equal(firefoxExecutablePath("/cache/firefox-1", "linux"), "/cache/firefox-1/firefox/firefox");
+	assert.equal(firefoxExecutablePath("/cache/firefox-1", "win32"), "/cache/firefox-1/firefox/firefox.exe");
+	assert.equal(
+		firefoxExecutablePath("/cache/firefox-1", "darwin"),
+		"/cache/firefox-1/firefox/Nightly.app/Contents/MacOS/firefox",
+	);
+});
+
+test("playwrightSetupCommands: adds npm install only when CLI is missing", () => {
+	assert.deepEqual(playwrightSetupCommands(true), ["playwright install firefox"]);
+	assert.deepEqual(playwrightSetupCommands(false), ["npm install -g playwright", "playwright install firefox"]);
+});
+
+test("resolvePlaywrightPath: first playwright on PATH, undefined when absent", () => {
+	const dir = join(tmpdir(), `playwright-path-test-${process.pid}`);
+	mkdirSync(dir, { recursive: true });
+	try {
+		writeFileSync(join(dir, "playwright"), "#!/bin/sh\n", { mode: 0o755 });
+		assert.equal(resolvePlaywrightPath(`${dir}:/nonexistent`), join(dir, "playwright"));
+		assert.equal(resolvePlaywrightPath(""), undefined);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("ketch-render parseArgs: defaults, options, and validation", () => {
+	assert.deepEqual(parseRenderArgs(["https://example.com"]), {
+		url: "https://example.com",
+		timeout: 30000,
+		userAgent: undefined,
+		help: false,
+	});
+	assert.deepEqual(parseRenderArgs(["https://example.com", "--timeout=5000", "--user-agent", "test-agent"]), {
+		url: "https://example.com",
+		timeout: 5000,
+		userAgent: "test-agent",
+		help: false,
+	});
+	assert.throws(() => parseRenderArgs([]), /missing <url>/);
+	assert.throws(() => parseRenderArgs(["https://example.com", "--browser", "firefox"]), /unknown option/);
+	assert.throws(() => parseRenderArgs(["not a url"]), /invalid URL/);
+});
+
 /* ------------------------------------------------------------ status */
 
 const SUMMARY = summarizeDoctor(DOCTOR_SAMPLE);
@@ -201,4 +265,24 @@ test("buildStatusLines: no keys set → keyless-chain line", () => {
 		config: { backend: "auto", brave_api_key_set: false },
 	});
 	assert.ok(lines.includes("keys set: none (keyless auto chain active)"));
+});
+
+test("buildStatusLines: Playwright Firefox states", () => {
+	const ok = buildStatusLines({
+		binPath: "/usr/bin/ketch",
+		playwrightFirefox: { state: "ok", location: "/home/u/.cache/ms-playwright/firefox-1555" },
+	});
+	assert.ok(ok.includes("playwright firefox: ok (/home/u/.cache/ms-playwright/firefox-1555)"));
+
+	const cli = buildStatusLines({ binPath: "/usr/bin/ketch", playwrightFirefox: { state: "cli_missing" } });
+	assert.ok(cli.some((l) => l.includes("Playwright CLI not found")));
+
+	const browser = buildStatusLines({ binPath: "/usr/bin/ketch", playwrightFirefox: { state: "browser_missing" } });
+	assert.ok(browser.some((l) => l.includes("Firefox not installed")));
+
+	const unknown = buildStatusLines({
+		binPath: "/usr/bin/ketch",
+		playwrightFirefox: { state: "unknown", detail: "dry-run failed" },
+	});
+	assert.ok(unknown.includes("playwright firefox: unknown — dry-run failed"));
 });
