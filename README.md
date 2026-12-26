@@ -42,6 +42,9 @@ pi install git:github.com/froooze/pi-plugins@v1
 | `blackhole-defaults` | Warns when a project-local pi-blackhole config, a `PI_BLACKHOLE_*` env var, a project `settings.json`, or a per-model `compaction.modelOverrides` entry shadows a value enforced by `settings-defaults` |
 | `btw` | `/btw [question]` opens a side question in a **forked copy of the current session, in a new terminal window** (`pi --fork …`). The fork is a point-in-time copy of the transcript, is pinned to the current provider/model/thinking level, and streams real thinking/tools; the main session is untouched. `/btw` alone opens Pi's multi-line editor, so formatted questions work (newlines preserved). Terminal auto-detected (tmux, the terminal you're running in, then xfce4-terminal, kitty, wezterm, alacritty, ghostty, konsole, gnome-terminal, x-terminal-emulator, xterm, macOS Terminal); the new window restores this process's environment, `PI_BTW_LAUNCH` overrides with a `{cmd}` template, `PI_BTW_PI` overrides the `pi` binary |
 | `colored-footer` | Per-stat colored footer; extension statuses (e.g. 🗜) render inline |
+| `compact-code` | Display-only fenced-code-block preview: assistant code blocks longer than 8 lines (default, `PI_CODE_PREVIEW_LINES`, `PI_COMPACT_CODE=off`) are shortened to the first 8 lines plus a truncation notice; full code stays in session/model context |
+| `compact-tools` | Collapses every tool call to one human-readable line (`Shell  cargo test …  ✓ 42.9s`, `Read  src/a.ts:10-14`, `Edit  a.ts`); click / Ctrl+O expands to Pi's original per-tool renderer. `PI_COMPACT_TOOLS=off` |
+| `compact-thinking` | Display-only thinking preview: flattens assistant thinking to one short line (default 240 chars, `PI_THINKING_PREVIEW_CHARS`, `PI_COMPACT_THINKING=off`) so the transcript keeps the gist without the wall of italic reasoning; full thinking stays in the session/model context. Applies only when thinking blocks are visible (`hideThinkingBlock: false`); a local `hideThinkingBlock: true` stays respected |
 | `compact-per-model` | Per-model auto-compact thresholds from `shared/compaction.ts`: 395k for the listed 1M-window models (muse-spark, glm, deepseek V4, Space Bunny Free), 249k fallback for unlisted models, 230k for luna (~85% of its 272k window), 165k for mimo-v2.6-flash-free (82.5% of its 200k window; the 249k fallback would sit above that window) — all below blackhole's 400k backstop on settled runs; blackhole stays the engine |
 | `exit` | `/exit` as an alias for Pi's built-in `/quit` — registers a command that calls `ctx.shutdown()`, the same hook `/quit` uses, so no `froooze/pi` fork change is needed (interactive mode exits when idle, or finishes the in-flight turn first) |
 | `fff-guard` | Confines FFF indexing to the project cwd (never `/`/`$HOME`; scanning flags declared in `settings-defaults.json`); warns when launched from `/`/`$HOME` and swallows pi-fff's duplicate `FFF init failed` toast for that same case (genuine FFF faults — corrupt DB, broken native binding — still surface; `PI_FFF_GUARD_STRICT=1` keeps the raw error), plus fail-fast `rg`/`fd` fallback hints |
@@ -173,8 +176,10 @@ To load only a subset, filter in `~/.pi/agent/settings.json`:
 
 ## 🎨 Theme: `dark-white-footer`
 
-Copy of the live `~/.pi/agent/themes/dark-white-footer.json`. Select it via `/settings`
-or in `settings.json`:
+Copy of the live `~/.pi/agent/themes/dark-white-footer.json`. Tool execution boxes use the terminal's
+default background (`toolPendingBg`/`toolSuccessBg`/`toolErrorBg` are `""`), so tool calls render as
+plain transcript text without green/red panels; fenced code blocks use normal text color with subtle
+borders instead of bright green. Select it via `/settings` or in `settings.json`:
 
 ```json
 {
