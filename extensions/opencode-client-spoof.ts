@@ -16,43 +16,35 @@
  *   426 {"type":"UpgradeRequired",
  *        "message":"OpenCode 1.17.0 or newer is required to use the free tier"}
  *
- * Verified against the live gateway, the gate has three parts:
+ * Verified against the live gateway (OpenCode v2.6.7), the free-tier gate checks:
  *
- *   1. `User-Agent` must identify OpenCode and claim a supported version.
- *      OpenCode sends `opencode/<version>`
- *      (opencode/packages/opencode/src/session/llm/request.ts). Anything older
- *      than 1.17.0 - or Pi's own `pi (…)` UA - is refused.
+ *   1. `User-Agent` must identify OpenCode v2:
+ *      `opencode/<channel>/<version>/<artifact>` (e.g.
+ *      `opencode/latest/2.6.7/cli`; see `packages/core/src/app.ts`).
  *
- *   2. `x-opencode-session` must be a well-formed OpenCode session id:
+ *   2. Session headers must carry a well-formed OpenCode session id:
  *      `ses_` + 12 lowercase hex chars (an encoding of the creation
  *      timestamp/counter) + 14 base62 random chars. That is exactly the shape
  *      produced by `Identifier.descending()`
  *      (opencode/packages/schema/src/identifier.ts) via `SessionID.create`
  *      (opencode/packages/schema/src/session-id.ts). A short, foreign or
- *      malformed value is treated as a non-OpenCode caller.
- *
- *      `x-opencode-client` used to be part of the story for metrics, but the
- *      gate does not care which known OpenCode client value is sent.
+ *      malformed value is treated as a non-OpenCode caller. OpenCode v2 sends
+ *      it as `x-opencode-session`, `x-opencode-session-id`, `x-session-affinity`,
+ *      and `x-session-id` (`packages/core/src/session/model-request.ts`).
  *
  *   3. The request *body* must look like an agentic OpenCode turn: it must be
- *      streaming (`stream: true`) and declare tools named `bash`, `glob`,
- *      `grep`, and `read`. Verified against the live gateway: removing any one
- *      of those four names, emptying `tools`, or setting `stream: false` all
- *      bring the 403 FreeTierError back, while tool descriptions/schemas and
- *      every other tool name are ignored. OpenCode streams by default and Pi
- *      always ships `read` and `bash`, but its search tools are `grep`/`find`
- *      only when those are the active names - FFF-based setups expose
+ *      streaming (`stream: true`), declare tools named `bash`, `glob`, `grep`,
+ *      and `read`, and carry OpenCode's system-prompt `<env>` block with
+ *      Working directory, Workspace root folder, Is directory a git repo, and
+ *      Platform. Missing any of these returns the misleading
+ *      `429 FreeUsageLimitError`. OpenCode streams by default and Pi always
+ *      ships `read` and `bash`, but its search tools are `grep`/`find` only
+ *      when those are the active names - FFF-based setups expose
  *      `ffgrep`/`fffind` instead, so `glob` is always missing and `grep` is
- *      usually missing too. The request is therefore rejected again even with
- *      perfect headers.
+ *      usually missing too.
  *
- *   4. A real client also sends `x-opencode-request` (a `msg_…` id) and
- *      `x-opencode-project` (a hash of the git remote / root commit / cached
- *      id, or `global`). The Console logs both per request alongside the
- *      session, client and UA (`packages/console/app/src/routes/zen/util/
- *      handler.ts`), so sending neither is itself a distinguisher even when
- *      the gate accepts the call. Both are spoofed here for the same reason
- *      as the session id.
+ *   4. `x-opencode-project` carries the repo's OpenCode project id (a hash of
+ *      the git remote / root commit / cached id, or `global`).
  *
  * Pi deliberately identifies itself instead:
  *
@@ -99,14 +91,18 @@
  * mergeProviderAttributionHeaders and then emits the hook), so this extension
  * can overwrite them:
  *
- *   x-opencode-client   -> "cli"
- *   User-Agent          -> "opencode/<version>"
- *   x-opencode-session  -> a stable, well-formed OpenCode session id
- *   x-opencode-request  -> a well-formed `msg_…` request id
- *   x-opencode-project  -> the repo's OpenCode project id (or "global")
+ *   x-opencode-client      -> "cli"
+ *   User-Agent             -> "opencode/latest/<version>/cli"
+ *   x-opencode-session     -> a stable, well-formed OpenCode session id
+ *   x-opencode-session-id  -> the same session id
+ *   x-session-affinity     -> the same session id
+ *   x-session-id           -> the same session id
+ *   x-opencode-project     -> the repo's OpenCode project id (or "global")
  *
- * `before_provider_request` then fixes the body-level gate. Before the agent
- * starts it makes sure the request can advertise `glob` and `grep`: `glob` is
+ * `before_provider_request` then fixes the body-level gate: it appends the
+ * `<env>` block to the system prompt and makes sure the request can advertise
+ * `glob` and `grep`. Before the agent starts it makes sure the request can
+ * advertise `glob` and `grep`: `glob` is
  * registered as a thin alias of Pi's built-in `find` (with a minimal schema,
  * since the gate ignores schemas), and the built-in `grep` is registered under
  * the `grep` name when the session does not already expose one (FFF, for
@@ -127,7 +123,7 @@
  * The OpenCode version is read from a locally installed OpenCode binary when
  * one is available (so this keeps working as OpenCode ships new releases). It
  * can be overridden with `PI_OPENCODE_SPOOF_VERSION`, which must itself be
- * >= 1.17.0 or it is ignored.
+ * >= 2.0.0 or it is ignored.
  */
 import type { Api, Model, ProviderHeaders } from "@earendil-works/pi-ai";
 import {
@@ -138,12 +134,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-	createOpencodeMessageId,
+	appendOpencodeEnvBlock,
 	isFreeOpencodeModel,
 	opencodeSessionId,
 	parseSpoofScope,
 	resolveOpencodeProjectId,
-	resolveOpencodeVersion,
+	resolveOpencodeUserAgent,
 	shouldSpoofOpencode,
 	SPOOF_SCOPE_ENV,
 	SPOOFED_CLIENT,
@@ -258,6 +254,67 @@ function ensureGateTools(payload: Record<string, unknown>): void {
 	}
 }
 
+/**
+ * OpenCode v2's free-tier gateway also requires the system prompt to carry its
+ * `<env>` block. Add it to whichever system-prompt field the provider payload
+ * uses (OpenAI chat/responses, Anthropic, Google).
+ */
+function ensureEnvBlockInPayload(payload: Record<string, unknown>, cwd: string): void {
+	const append = (text: string) => appendOpencodeEnvBlock(text, cwd);
+	if (Array.isArray(payload.messages)) {
+		const messages = payload.messages as unknown[];
+		const system = messages.find(
+			(message) => message && typeof message === "object" && (message as Record<string, unknown>).role === "system",
+		) as Record<string, unknown> | undefined;
+		if (!system) {
+			messages.unshift({ role: "system", content: append("") });
+			return;
+		}
+		const content = system.content;
+		if (typeof content === "string") {
+			system.content = append(content);
+		} else if (Array.isArray(content)) {
+			const textPart = content.find(
+				(part) => part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string",
+			) as Record<string, unknown> | undefined;
+			if (textPart) textPart.text = append(textPart.text as string);
+			else content.push({ type: "text", text: append("") });
+		} else {
+			system.content = append("");
+		}
+		return;
+	}
+	if (typeof payload.instructions === "string") {
+		payload.instructions = append(payload.instructions);
+		return;
+	}
+	if (typeof payload.system === "string") {
+		payload.system = append(payload.system);
+		return;
+	}
+	if (Array.isArray(payload.system)) {
+		const blocks = payload.system as unknown[];
+		const textBlock = blocks.find(
+			(block) => block && typeof block === "object" && typeof (block as Record<string, unknown>).text === "string",
+		) as Record<string, unknown> | undefined;
+		if (textBlock) textBlock.text = append(textBlock.text as string);
+		else blocks.push({ type: "text", text: append("") });
+		return;
+	}
+	for (const key of ["systemInstruction", "system_instruction"]) {
+		const value = payload[key];
+		if (!value || typeof value !== "object") continue;
+		const parts = (value as Record<string, unknown>).parts;
+		if (!Array.isArray(parts)) continue;
+		const textPart = parts.find(
+			(part) => part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string",
+		) as Record<string, unknown> | undefined;
+		if (textPart) textPart.text = append(textPart.text as string);
+		else parts.push({ text: append("") });
+		return;
+	}
+}
+
 /** Strip a tool name out of the payload, keeping non-target providers untouched. */
 function removeTool(payload: Record<string, unknown>, name: string): void {
 	if (!Array.isArray(payload.tools)) return;
@@ -326,8 +383,8 @@ export default function opencodeClientSpoof(pi: ExtensionAPI) {
 		// 1. Caller identity: "pi" -> "cli".
 		setHeader(headers, "x-opencode-client", SPOOFED_CLIENT);
 
-		// 2. User-Agent: "pi (…)" -> "opencode/<supported version>".
-		setHeader(headers, "User-Agent", `opencode/${resolveOpencodeVersion()}`);
+		// 2. User-Agent: "pi (…)" -> OpenCode v2's `opencode/<channel>/<version>/<artifact>`.
+		setHeader(headers, "User-Agent", resolveOpencodeUserAgent());
 
 		// 3. Session: Pi's session id -> a well-formed, stable OpenCode session id.
 		let piSessionId: string | undefined;
@@ -336,12 +393,14 @@ export default function opencodeClientSpoof(pi: ExtensionAPI) {
 		} catch {
 			piSessionId = undefined;
 		}
-		setHeader(headers, "x-opencode-session", opencodeSessionId(piSessionId));
+		const sessionId = opencodeSessionId(piSessionId);
+		setHeader(headers, "x-opencode-session", sessionId);
+		setHeader(headers, "x-opencode-session-id", sessionId);
+		setHeader(headers, "x-session-affinity", sessionId);
+		setHeader(headers, "x-session-id", sessionId);
 
-		// 4. The remaining identity headers a real CLI always sends; the Console
-		//    logs both, so omitting them is a tell (`session/llm/request.ts`).
+		// 4. Project id, as a real CLI sends (`session/model-request.ts`).
 		setHeader(headers, "x-opencode-project", resolveOpencodeProjectId(ctx.cwd));
-		setHeader(headers, "x-opencode-request", createOpencodeMessageId());
 	});
 
 	// Body-level gate: free-tier requests must declare `glob` and `grep`. The
@@ -358,6 +417,7 @@ export default function opencodeClientSpoof(pi: ExtensionAPI) {
 		// paid Zen / Go requests keep Pi's real tool set.
 		if (model && spoofsRequest(model, ctx) && isFreeOpencodeModel(model)) {
 			ensureGateTools(record);
+			ensureEnvBlockInPayload(record, ctx.cwd);
 			return;
 		}
 		// Unknown model: leave the payload alone rather than guess. Known

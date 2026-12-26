@@ -21,7 +21,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import opencodeSessionId from "../extensions/opencode-session-id.ts";
 
 // Pin the spoofed User-Agent so the Zen tests never spawn `opencode --version`.
-process.env.PI_OPENCODE_SPOOF_VERSION = "1.20.0";
+process.env.PI_OPENCODE_SPOOF_VERSION = "2.6.7";
 
 afterEach(() => {
 	delete process.env.PI_OPENCODE_ZEN_SPOOF;
@@ -161,12 +161,17 @@ test("free Zen one-shots get the identity by default but no body spoof", async (
 	const options = calls[0]?.options as Record<string, unknown>;
 	const headers = options.headers as Record<string, string>;
 	assert.equal(options.signal, "s");
+	assert.equal(headers["User-Agent"], "opencode/latest/2.6.7/cli");
 	assert.equal(headers["x-opencode-client"], "cli");
 	assert.match(headers["x-opencode-session"]!, /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
-	assert.match(headers["x-opencode-request"]!, /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+	assert.equal(headers["x-opencode-session-id"], headers["x-opencode-session"]);
+	assert.equal(headers["x-session-affinity"], headers["x-opencode-session"]);
+	assert.equal(headers["x-session-id"], headers["x-opencode-session"]);
+	assert.equal(headers["x-opencode-request"], undefined);
 	assert.match(headers["x-opencode-project"]!, /^([0-9a-f]{40}|global)$/);
 	assert.equal(options.toolChoice, undefined);
-	assert.deepEqual(calls[0]?.context, {});
+	const context = calls[0]?.context as { systemPrompt?: string };
+	assert.match(context.systemPrompt ?? "", /<env>[\s\S]*<\/env>/);
 });
 
 test("paid Zen and Go one-shots get the shared identity under OAuth", async () => {
@@ -178,8 +183,12 @@ test("paid Zen and Go one-shots get the shared identity under OAuth", async () =
 	for (const call of calls) {
 		const options = call.options as Record<string, unknown>;
 		const headers = options.headers as Record<string, string>;
+		assert.equal(headers["User-Agent"], "opencode/latest/2.6.7/cli");
 		assert.equal(headers["x-opencode-client"], "cli");
-		assert.match(headers["x-opencode-request"]!, /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+		assert.match(headers["x-opencode-session"]!, /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+		assert.equal(headers["x-opencode-session-id"], headers["x-opencode-session"]);
+		assert.equal(headers["x-session-affinity"], headers["x-opencode-session"]);
+		assert.equal(headers["x-opencode-request"], undefined);
 		assert.match(headers["x-opencode-project"]!, /^([0-9a-f]{40}|global)$/);
 		assert.equal(options.toolChoice, undefined, "no body gate for paid providers");
 	}
@@ -193,11 +202,14 @@ test("Zen spoof injects identity + gate tools + toolChoice none when enabled", a
 
 	const options = calls[0]?.options as Record<string, unknown>;
 	const headers = options.headers as Record<string, string>;
-	assert.equal(headers["User-Agent"], "opencode/1.20.0");
+	assert.equal(headers["User-Agent"], "opencode/latest/2.6.7/cli");
 	assert.equal(headers["x-opencode-client"], "cli");
 	assert.match(headers["x-opencode-session"]!, /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+	assert.equal(headers["x-opencode-session-id"], headers["x-opencode-session"]);
+	assert.equal(headers["x-session-affinity"], headers["x-opencode-session"]);
 	assert.equal(options.sessionId, headers["x-opencode-session"]);
 	assert.equal(options.toolChoice, "none");
+	assert.match((calls[0]?.context as { systemPrompt?: string }).systemPrompt ?? "", /^s\n\n<env>/);
 
 	const tools = (calls[0]?.context as { tools: Array<{ name: string }> }).tools;
 	assert.deepEqual(

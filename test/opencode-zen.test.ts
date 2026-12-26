@@ -17,6 +17,7 @@ import { join } from "node:path";
 
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
+	appendOpencodeEnvBlock,
 	createOpencodeMessageId,
 	createOpencodeSessionId,
 	isAtLeast,
@@ -27,7 +28,9 @@ import {
 	opencodeSessionId,
 	parseSpoofScope,
 	parseVersion,
+	resolveOpencodeEnvBlock,
 	resolveOpencodeProjectId,
+	resolveOpencodeUserAgent,
 	shouldSpoofOpencode,
 } from "../extensions/shared/opencode-zen.ts";
 
@@ -68,6 +71,29 @@ test("resolveOpencodeProjectId returns a git id for a repo and global elsewhere"
 	assert.match(resolveOpencodeProjectId(process.cwd()), /^([0-9a-f]{40}|global)$/);
 	const outside = mkdtempSync(join(tmpdir(), "opencode-project-"));
 	assert.equal(resolveOpencodeProjectId(outside), "global");
+});
+
+test("resolveOpencodeUserAgent uses OpenCode v2 channel/version/artifact format", () => {
+	const previous = process.env.PI_OPENCODE_SPOOF_VERSION;
+	process.env.PI_OPENCODE_SPOOF_VERSION = "2.6.7";
+	try {
+		assert.equal(resolveOpencodeUserAgent(), "opencode/latest/2.6.7/cli");
+	} finally {
+		if (previous === undefined) delete process.env.PI_OPENCODE_SPOOF_VERSION;
+		else process.env.PI_OPENCODE_SPOOF_VERSION = previous;
+	}
+});
+
+test("resolveOpencodeEnvBlock emits the OpenCode v2 <env> block", () => {
+	const block = resolveOpencodeEnvBlock(process.cwd());
+	assert.match(
+		block,
+		/^<env>\n  Working directory: .+\n  Workspace root folder: .+\n  Is directory a git repo: yes\n  Platform: .+\n<\/env>$/,
+	);
+	assert.equal(appendOpencodeEnvBlock("hello", process.cwd()), `hello\n\n${block}`);
+	assert.equal(appendOpencodeEnvBlock(`x\n${block}`, process.cwd()), `x\n${block}`);
+	const outside = mkdtempSync(join(tmpdir(), "opencode-env-"));
+	assert.match(resolveOpencodeEnvBlock(outside), /Is directory a git repo: no/);
 });
 
 test("isFreeModel prefers the -free marker, then zero cost", () => {

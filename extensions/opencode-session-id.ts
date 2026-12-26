@@ -41,15 +41,15 @@
  * `opencode-client-spoof` normally applies through `before_provider_headers` /
  * `before_provider_request` — hooks the runtime facade never emits.
  *
- * Setting `PI_OPENCODE_ZEN_SPOOF=1` extends this wrapper to spoofed Zen
- * one-shot completions: it injects the spoofed `User-Agent`/`x-opencode-client`
- * headers, a well-formed `ses_…` session id plus `x-opencode-project` and
- * `x-opencode-request` (the other identity headers the Console logs, matching
- * `opencode/packages/opencode/src/session/llm/request.ts`), and — only for
- * tool-free contexts — the four gate tool names (`bash`, `glob`, `grep`,
- * `read`) with `toolChoice: "none"`. Declaring the tools satisfies the body gate
- * while forbidding the model from calling them, so the one-shot stays
- * functionally tool-free.
+ * Spoofed Zen one-shot completions inject the v2 `User-Agent`/`x-opencode-client`
+ * headers, a well-formed `ses_…` session id in `x-opencode-session`,
+ * `x-opencode-session-id`, `x-session-affinity`, and `x-session-id`, plus
+ * `x-opencode-project`. Free-tier one-shots also get the system-prompt `<env>`
+ * block the gateway checks. Setting `PI_OPENCODE_ZEN_SPOOF=1` additionally
+ * injects — only for tool-free contexts — the four gate tool names (`bash`,
+ * `glob`, `grep`, `read`) with `toolChoice: "none"`. Declaring the tools
+ * satisfies the body gate while forbidding the model from calling them, so the
+ * one-shot stays functionally tool-free.
  *
  * Which models get the spoofed identity follows `opencode-client-spoof`'s
  * `PI_OPENCODE_SPOOF_SCOPE` (`auto` also covers paid Zen and Go when the
@@ -57,22 +57,21 @@
  * never disagree on the account's client identity. Non-OpenCode providers are
  * never affected.
  *
- * The free-tier *body* spoof (gate tools + `toolChoice: "none"`) remains
- * behind `PI_OPENCODE_ZEN_SPOOF=1` and is unverified against the live gateway:
- * it is unknown whether Zen accepts `tool_choice: "none"` as a genuine agentic
- * turn. Paid Zen/Go one-shots get the identity headers only, matching the main
- * agent, with no body spoof.
+ * The free-tier tool stub (`toolChoice: "none"`) remains behind
+ * `PI_OPENCODE_ZEN_SPOOF=1`; the `<env>` block is always added for free-tier
+ * one-shots. Paid Zen/Go one-shots get the identity headers only, matching the
+ * main agent, with no body spoof.
  */
 import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	createOpencodeMessageId,
+	appendOpencodeEnvBlock,
 	isFreeOpencodeModel,
 	isOpencodeModel,
 	opencodeSessionId,
 	parseSpoofScope,
 	resolveOpencodeProjectId,
-	resolveOpencodeVersion,
+	resolveOpencodeUserAgent,
 	shouldSpoofOpencode,
 	SPOOF_SCOPE_ENV,
 	SPOOFED_CLIENT,
@@ -165,7 +164,13 @@ function gateTools(): Tool[] {
  * are only injected for free-tier models when the legacy
  * `PI_OPENCODE_ZEN_SPOOF` opt-in is set; paid Zen needs no body spoof.
  */
-function spoofZen(piSessionId: string, options: unknown, context: unknown, injectGateTools: boolean) {
+function spoofZen(
+	piSessionId: string,
+	options: unknown,
+	context: unknown,
+	injectGateTools: boolean,
+	injectEnvBlock: boolean,
+) {
 	const opts = (options && typeof options === "object" ? options : {}) as Record<string, unknown>;
 	const zenSessionId = opencodeSessionId(piSessionId);
 	const nextOptions: Record<string, unknown> = {
@@ -173,16 +178,23 @@ function spoofZen(piSessionId: string, options: unknown, context: unknown, injec
 		sessionId: zenSessionId,
 		headers: {
 			...(opts.headers as Record<string, string> | undefined),
-			"User-Agent": `opencode/${resolveOpencodeVersion()}`,
+			"User-Agent": resolveOpencodeUserAgent(),
 			"x-opencode-client": SPOOFED_CLIENT,
 			"x-opencode-session": zenSessionId,
+			"x-opencode-session-id": zenSessionId,
+			"x-session-affinity": zenSessionId,
+			"x-session-id": zenSessionId,
 			"x-opencode-project": resolveOpencodeProjectId(sessionState().cwd),
-			"x-opencode-request": createOpencodeMessageId(),
 		},
 	};
 	let nextContext = context;
-	if (injectGateTools && !hasTools(context)) {
-		nextContext = { ...(context && typeof context === "object" ? context : {}), tools: gateTools() };
+	if (injectEnvBlock) {
+		const ctxObj = (context && typeof context === "object" ? context : {}) as Record<string, unknown>;
+		const systemPrompt = typeof ctxObj.systemPrompt === "string" ? ctxObj.systemPrompt : "";
+		nextContext = { ...ctxObj, systemPrompt: appendOpencodeEnvBlock(systemPrompt, sessionState().cwd) };
+	}
+	if (injectGateTools && !hasTools(nextContext)) {
+		nextContext = { ...(nextContext && typeof nextContext === "object" ? nextContext : {}), tools: gateTools() };
 		if (!("toolChoice" in opts)) nextOptions.toolChoice = "none";
 	}
 	return { options: nextOptions, context: nextContext };
@@ -205,10 +217,11 @@ function patchRuntime(runtime: unknown): void {
 				return original.call(this, model, context, options);
 			}
 			if (shouldSpoofOneShot(model)) {
-				// Free-tier one-shots need the body gate; keep that behind the
-				// unverified opt-in. Paid Zen only needs the identity headers.
-				const injectGateTools = isFreeOpencodeModel(model) && zenSpoofEnabled();
-				const spoofed = spoofZen(sessionId, options, context, injectGateTools);
+				// Free-tier one-shots need the body gate; keep the tool stub behind
+				// the opt-in, but always include the `<env>` block the gateway checks.
+				const free = isFreeOpencodeModel(model);
+				const injectGateTools = free && zenSpoofEnabled();
+				const spoofed = spoofZen(sessionId, options, context, injectGateTools, free);
 				return original.call(this, model, spoofed.context, spoofed.options);
 			}
 			const next = hasSessionId(options) ? options : { ...(options as object | undefined), sessionId };

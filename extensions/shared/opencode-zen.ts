@@ -11,10 +11,11 @@
  *     reach those hooks.
  *
  * This module owns the shared, pure-ish pieces so the two do not drift:
- * version resolution, the OpenCode-shaped `ses_…`/`msg_…` id generators, the
- * `x-opencode-project` resolver, and free-model detection. It performs no I/O
- * beyond the optional `opencode --version` probe in `resolveOpencodeVersion()`
- * and the read-only `git` calls in `resolveOpencodeProjectId()`.
+ * version/User-Agent resolution, the OpenCode-shaped `ses_…`/`msg_…` id
+ * generators, the `x-opencode-project` and `<env>` block resolvers, and
+ * free-model detection. It performs no I/O beyond the optional
+ * `opencode --version` probe in `resolveOpencodeVersion()` and the read-only
+ * `git` calls in `resolveOpencodeProjectId()` / `resolveOpencodeEnvBlock()`.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -37,11 +38,15 @@ export const OPENCODE_HOST = "opencode.ai";
 /** Value OpenCode's own CLI sends by default (`OPENCODE_CLIENT`). */
 export const SPOOFED_CLIENT = "cli";
 
-/** Zen's free tier refuses OpenCode clients older than this. */
-export const MIN_OPENCODE_VERSION: readonly [number, number, number] = [1, 17, 0];
+/** Release channel and artifact name in OpenCode v2's User-Agent. */
+export const OPENCODE_CHANNEL = "latest";
+export const OPENCODE_ARTIFACT = "cli";
+
+/** OpenCode v2's free-tier gate expects the v2 client identity. */
+export const MIN_OPENCODE_VERSION: readonly [number, number, number] = [2, 0, 0];
 
 /** Used when no local OpenCode install can be found. */
-export const FALLBACK_OPENCODE_VERSION = "1.18.31";
+export const FALLBACK_OPENCODE_VERSION = "2.6.7";
 
 /** base62 alphabet OpenCode uses for the random tail of its identifiers. */
 const ID_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -96,6 +101,11 @@ export function resolveOpencodeVersion(): string {
 
 	cachedVersion = FALLBACK_OPENCODE_VERSION;
 	return cachedVersion;
+}
+
+/** OpenCode v2's User-Agent: `opencode/<channel>/<version>/<artifact>`. */
+export function resolveOpencodeUserAgent(): string {
+	return `opencode/${OPENCODE_CHANNEL}/${resolveOpencodeVersion()}/${OPENCODE_ARTIFACT}`;
 }
 
 let lastTimestamp = 0;
@@ -217,6 +227,44 @@ function computeOpencodeProjectId(cwd: string): string {
 				.sort()[0]
 		: undefined;
 	return root ?? "global";
+}
+
+let cachedEnvCwd: string | undefined;
+let cachedEnvBlock: string | undefined;
+
+/** The workspace root OpenCode reports in its system-prompt `<env>` block. */
+export function resolveOpencodeWorkspaceRoot(cwd = process.cwd()): string {
+	const directory = resolvePath(cwd);
+	const top = git(directory, ["rev-parse", "--show-toplevel"]);
+	return top ? resolvePath(top) : directory;
+}
+
+/**
+ * OpenCode v2's system-prompt environment block. The free-tier gateway checks
+ * for this block (all four fields) as part of its client fingerprint.
+ */
+export function resolveOpencodeEnvBlock(cwd = process.cwd()): string {
+	const directory = resolvePath(cwd);
+	if (cachedEnvBlock !== undefined && cachedEnvCwd === directory) return cachedEnvBlock;
+	const root = resolveOpencodeWorkspaceRoot(directory);
+	const isGit = git(directory, ["rev-parse", "--is-inside-work-tree"]) === "true";
+	cachedEnvCwd = directory;
+	cachedEnvBlock = [
+		"<env>",
+		`  Working directory: ${directory}`,
+		`  Workspace root folder: ${root}`,
+		`  Is directory a git repo: ${isGit ? "yes" : "no"}`,
+		`  Platform: ${process.platform}`,
+		"</env>",
+	].join("\n");
+	return cachedEnvBlock;
+}
+
+/** Append the OpenCode `<env>` block unless the prompt already has one. */
+export function appendOpencodeEnvBlock(text: string, cwd = process.cwd()): string {
+	if (/<env>[\s\S]*?<\/env>/.test(text)) return text;
+	const block = resolveOpencodeEnvBlock(cwd);
+	return text ? `${text}\n\n${block}` : block;
 }
 
 /** Pi session id -> OpenCode-shaped session id, so Zen's sticky routing stays stable. */
