@@ -37,7 +37,7 @@
     "goal-loop": {
       "backfill": {
         "enabled": true,
-        "intervalMs": 30000,
+        "intervalMs": 300000,
         "answerQuestions": true,
         "maxStalledSpins": 3
       }
