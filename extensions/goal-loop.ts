@@ -331,8 +331,10 @@ export default function goalLoop(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("goal", {
+	const goalCommand = {
 		description: "Run a lightweight persistent goal loop: /goal [status|pause|resume|stop|interval <ms>|questions on|off|<objective>]",
+		// Hide Pi's noisy `[u:git:github.com/...]` autocomplete tag for /goal.
+		hideSourceTag: true,
 		handler: async (args, ctx) => {
 			const raw = args.trim();
 			const lower = raw.toLowerCase();
@@ -446,7 +448,8 @@ export default function goalLoop(pi: ExtensionAPI) {
 			if (ctx.isIdle()) pi.sendUserMessage(kickoff);
 			else pi.sendUserMessage(kickoff, { deliverAs: "followUp" });
 		},
-	});
+	};
+	pi.registerCommand("goal", goalCommand);
 
 	pi.on("agent_settled", async (event, ctx) => {
 		try {

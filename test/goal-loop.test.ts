@@ -6,6 +6,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 
+import goalLoop from "../extensions/goal-loop.ts";
 import {
 	GOAL_CONFIG_DEFAULTS,
 	GOAL_STATE_ENTRY,
@@ -107,6 +108,23 @@ test("hasProgressSince counts tool results and assistant tool calls, not plain t
 	assert.equal(hasProgressSince(entries, 0), true);
 	assert.equal(hasProgressSince(entries, 2), false);
 	assert.equal(hasProgressSince([...entries, toolResultEntry()], 2), true);
+});
+
+test("goal command hides the package source tag in autocomplete", () => {
+	const commands: Array<{ name: string; options: Record<string, any> }> = [];
+	goalLoop({
+		on() {},
+		registerTool() {},
+		registerCommand(name: string, options: Record<string, any>) {
+			commands.push({ name, options });
+		},
+		appendEntry() {},
+		sendUserMessage() {},
+	} as any);
+
+	const goal = commands.find((cmd) => cmd.name === "goal");
+	assert.ok(goal);
+	assert.equal(goal.options.hideSourceTag, true);
 });
 
 test("continuation prompts include objective, tool guidance, completion, and question policy", () => {
