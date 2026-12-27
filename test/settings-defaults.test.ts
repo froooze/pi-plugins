@@ -194,6 +194,11 @@ test("settings-defaults.json agrees with the code constants for every target", (
 	assert.equal(targets["pi-fff"]?.env?.enableFsRootScanning, "FFF_ENABLE_ROOT_SCAN");
 	assert.equal(targets["pi-fff"]?.env?.enableHomeDirScanning, "FFF_ENABLE_HOME_SCAN");
 
-	// rpiv-todo
-	assert.equal(targets["rpiv-todo"]?.backfill?.maxWidgetLines, 5);
+	// pi-goal-x — goal tasks are the single task list while a goal is focused.
+	assert.match(String(targets["pi-goal-x"]?.backfill?.["instructions.goal"]), /set_goal_tasks/);
+	assert.match(String(targets["pi-goal-x"]?.backfill?.["instructions.goal"]), /update_goal_task immediately/);
+
+	// rpiv-todo — enough rows that completed tasks stay visible as struck-through
+	// rows instead of being collapsed into the overflow summary.
+	assert.equal(targets["rpiv-todo"]?.enforce?.maxWidgetLines, 8);
 });

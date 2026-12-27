@@ -34,9 +34,14 @@
         "enableHomeDirScanning": "FFF_ENABLE_HOME_SCAN"
       }
     },
-    "rpiv-todo": {
+    "pi-goal-x": {
       "backfill": {
-        "maxWidgetLines": 5
+        "instructions.goal": "Use the goal task tools for work on this goal: set_goal_tasks to plan milestones and update_goal_task immediately when starting (start) or finishing (complete) each task. Do not create or update a separate rpiv-todo list (the todo tool) for the same work."
+      }
+    },
+    "rpiv-todo": {
+      "enforce": {
+        "maxWidgetLines": 8
       }
     }
   }

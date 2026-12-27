@@ -9,7 +9,7 @@
 
 ## Bundled extension bumps
 
-The three bundled extensions (`@ff-labs/pi-fff`, `@juicesharp/rpiv-todo`, `pi-blackhole`) are pinned as exact-commit GitHub tarballs in `package.json`. (`/btw` is now an own extension — `extensions/btw.ts` — and `@juicesharp/rpiv-btw` is no longer pinned or loaded.) `pi update --extensions` does **not** discover newer commits of these forks — it installs only the pinned commit. Bumping moves the pin here and pushes; `pi update --extensions` then re-clones, wipes `node_modules/`, and runs `npm install`.
+The three forked bundled extensions (`@ff-labs/pi-fff`, `@juicesharp/rpiv-todo`, `pi-blackhole`) are pinned as exact-commit GitHub tarballs in `package.json`; `pi-goal-x` is pinned to an exact npm version (`.npmrc` sets `legacy-peer-deps=true` because the pinned `pi-blackhole` fork still declares a `<1.0` Pi peer range while `pi-goal-x` requires `>=1.4`). (`/btw` is now an own extension — `extensions/btw.ts` — and `@juicesharp/rpiv-btw` is no longer pinned or loaded.) `pi update --extensions` does **not** discover newer commits of these forks — it installs only the pinned commit. Bumping moves the pin here and pushes; `pi update --extensions` then re-clones, wipes `node_modules/`, and runs `npm install`.
 
 A bump touches **four** places — miss one and docs/installs drift:
 
