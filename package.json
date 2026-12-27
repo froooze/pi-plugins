@@ -12,8 +12,7 @@
       "./extensions",
       "node_modules/@ff-labs/pi-fff/src/index.ts",
       "node_modules/@juicesharp/rpiv-todo/index.ts",
-      "node_modules/pi-blackhole/index.ts",
-      "node_modules/pi-goal-x/extensions/goal.ts"
+      "node_modules/pi-blackhole/index.ts"
     ],
     "skills": [
       "./skills"
@@ -28,11 +27,10 @@
   "dependencies": {
     "@ff-labs/pi-fff": "https://github.com/froooze/fff/archive/18ac372da0152c7c9a57ffc2613b0829621ee68e.tar.gz",
     "@juicesharp/rpiv-todo": "https://github.com/froooze/rpiv-mono/archive/4d52270f664165c3280b805ebd0e40bf5d6bcc93.tar.gz",
-    "pi-blackhole": "https://github.com/froooze/pi-blackhole/archive/e0cbdf0a4ae4ca875dec866d4032feb4fe610862.tar.gz",
-    "pi-goal-x": "0.39.4"
+    "pi-blackhole": "https://github.com/froooze/pi-blackhole/archive/e0cbdf0a4ae4ca875dec866d4032feb4fe610862.tar.gz"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --no-warnings --test test/btw.test.ts test/colored-footer.test.ts test/compact-code.test.ts test/compact-thinking.test.ts test/compact-tools.test.ts test/local-history.test.ts test/prompt-slim.test.ts test/compaction.test.ts test/opencode-zen.test.ts test/opencode-oauth.test.ts test/opencode-session-id.test.ts test/todo-reconcile.test.ts test/task-notify.test.ts test/model-defaults.test.ts test/model-hotkeys.test.ts test/settings-defaults.test.ts test/ketch-setup.test.ts test/pi-upgrade.test.ts test/fff-guard.test.ts test/exit.test.ts test/oppi-tools.test.ts test/pins.test.ts test/bundle-pins.test.ts test/pi-goal.test.ts",
+    "test": "node --experimental-strip-types --no-warnings --test test/btw.test.ts test/colored-footer.test.ts test/compact-code.test.ts test/compact-thinking.test.ts test/compact-tools.test.ts test/local-history.test.ts test/prompt-slim.test.ts test/compaction.test.ts test/opencode-zen.test.ts test/opencode-oauth.test.ts test/opencode-session-id.test.ts test/todo-reconcile.test.ts test/task-notify.test.ts test/model-defaults.test.ts test/model-hotkeys.test.ts test/settings-defaults.test.ts test/ketch-setup.test.ts test/pi-upgrade.test.ts test/fff-guard.test.ts test/exit.test.ts test/oppi-tools.test.ts test/pins.test.ts test/bundle-pins.test.ts test/goal-loop.test.ts",
     "test:pins": "node --experimental-strip-types --no-warnings --test test/pins.test.ts",
     "fork:split": "node scripts/fork-split.mjs"
   },
@@ -42,13 +40,6 @@
     "@earendil-works/pi-tui": "*",
     "@sinclair/typebox": "*",
     "typebox": "*"
-  },
-  "devDependencies": {
-    "@earendil-works/pi-ai": "0.85.1",
-    "@earendil-works/pi-coding-agent": "0.85.1",
-    "@earendil-works/pi-tui": "0.85.1",
-    "@sinclair/typebox": "0.34.52",
-    "typebox": "1.3.30"
   },
   "allowScripts": {
     "@google/genai": true,

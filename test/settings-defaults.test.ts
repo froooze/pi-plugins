@@ -22,6 +22,7 @@ import {
 	KEEP_RECENT_TOKENS,
 	RETAINED_TOOL_OUTPUT_MAX_TOKENS,
 } from "../extensions/shared/compaction.ts";
+import { GOAL_CONFIG_DEFAULTS } from "../extensions/shared/goal.ts";
 import {
 	type EnvLike,
 	applySettingsDefaults,
@@ -194,9 +195,11 @@ test("settings-defaults.json agrees with the code constants for every target", (
 	assert.equal(targets["pi-fff"]?.env?.enableFsRootScanning, "FFF_ENABLE_ROOT_SCAN");
 	assert.equal(targets["pi-fff"]?.env?.enableHomeDirScanning, "FFF_ENABLE_HOME_SCAN");
 
-	// pi-goal-x — goal tasks are the single task list while a goal is focused.
-	assert.match(String(targets["pi-goal-x"]?.backfill?.["instructions.goal"]), /set_goal_tasks/);
-	assert.match(String(targets["pi-goal-x"]?.backfill?.["instructions.goal"]), /update_goal_task immediately/);
+	// goal-loop — duplicate the runtime defaults so new installs get sane values.
+	assert.equal(targets["goal-loop"]?.backfill?.enabled, GOAL_CONFIG_DEFAULTS.enabled);
+	assert.equal(targets["goal-loop"]?.backfill?.intervalMs, GOAL_CONFIG_DEFAULTS.intervalMs);
+	assert.equal(targets["goal-loop"]?.backfill?.answerQuestions, GOAL_CONFIG_DEFAULTS.answerQuestions);
+	assert.equal(targets["goal-loop"]?.backfill?.maxStalledSpins, GOAL_CONFIG_DEFAULTS.maxStalledSpins);
 
 	// rpiv-todo — enough rows that completed tasks stay visible as struck-through
 	// rows instead of being collapsed into the overflow summary.

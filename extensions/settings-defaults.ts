@@ -109,8 +109,8 @@ function targetPath(id: string): string | undefined {
 			return join(dir, "pi-blackhole", "pi-blackhole-config.json");
 		case "pi-fff":
 			return join(dir, "pi-fff.json");
-		case "pi-goal-x":
-			return join(dir, "pi-goal-x-settings.json");
+		case "goal-loop":
+			return join(dir, "goal-loop.json");
 		case "rpiv-todo":
 			return rpivTodoConfigPath();
 		default:

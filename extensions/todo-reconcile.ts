@@ -38,9 +38,9 @@
  * - Interactive TUI only. Headless/print sessions and subagents have nothing
  *   to nudge; RPC/JSON consumers are programmatic and must not receive an
  *   unsolicited user turn.
- * - When a `pi-goal-x` goal is focused (active, paused, or blocked), this
- *   extension stands down: the goal owns continuation and its own task list.
- *   It resumes for ordinary non-goal work once the goal is cleared/completed.
+ * - When a `goal-loop` goal is active or paused, this extension stands down:
+ *   the goal owns continuation and uses the same `rpiv-todo` task list. It
+ *   resumes for ordinary work once the goal is cleared or completed.
  *
  * Config (optional), `<agentDir>/todo-reconcile.json` (or
  * `$PI_CODING_AGENT_DIR/todo-reconcile.json`):
@@ -53,7 +53,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { hasFocusedPiGoal } from "./shared/pi-goal.ts";
+import { hasLiveGoal } from "./shared/goal.ts";
 
 export type TaskStatus = "pending" | "in_progress" | "completed" | "deleted";
 
@@ -375,8 +375,8 @@ export default function (pi: ExtensionAPI) {
 			if (!id) return; // cannot key the guard reliably — do not risk cross-session suppression
 
 			const entries = Array.from(ctx.sessionManager.getBranch() as Iterable<unknown>);
-			if (hasFocusedPiGoal(entries)) {
-				states.delete(id); // pi-goal-x owns continuation while a goal is focused
+			if (hasLiveGoal(entries)) {
+				states.delete(id); // goal-loop owns continuation while a goal is live
 				return;
 			}
 			const snapshot = latestTodoSnapshot(entries);

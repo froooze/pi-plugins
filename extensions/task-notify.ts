@@ -79,9 +79,9 @@
  * succeeded. `sound` with no argument lists the current choice and options.
  *
  * TUI-only: headless/print/RPC sessions have no desktop to notify.
- * While a `pi-goal-x` goal is actively auto-continuing, intermediate settled
+ * While a `goal-loop` goal is actively auto-continuing, intermediate settled
  * turns are silent; the toast fires when the goal actually stops (complete,
- * paused, blocked, budget-limited, or unfocused).
+ * paused, awaiting input, or cleared).
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -92,7 +92,7 @@ import {
 	type ExtensionCommandContext,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { isPiGoalActiveOnBranch } from "./shared/pi-goal.ts";
+import { isGoalActive } from "./shared/goal.ts";
 
 // ============================================================================
 // Pure helpers (exported for tests)
@@ -589,7 +589,7 @@ export default function taskNotify(pi: ExtensionAPI) {
 			const branch = ctx.sessionManager.getBranch() as Iterable<unknown>;
 			// Intermediate goal continuations settle between turns; stay silent
 			// until the goal actually stops so a long run does not spam toasts.
-			if (isPiGoalActiveOnBranch(branch, ctx.cwd)) return;
+			if (isGoalActive(branch)) return;
 			const outcome = classifyStopReason(lastAssistantStopReason(branch));
 			if (!shouldNotifyOutcome(config, outcome)) return;
 
