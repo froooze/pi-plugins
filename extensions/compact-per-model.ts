@@ -54,6 +54,7 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
+	COMPACT_BACKSTOP_TOKENS,
 	COMPACT_PER_MODEL_1M,
 	COMPACT_PER_MODEL_LUNA,
 	COMPACT_PER_MODEL_MIMO,
@@ -255,6 +256,12 @@ export default function compactPerModel(pi: ExtensionAPI) {
 		const threshold = thresholdFor(cfg, ctx.model?.provider, ctx.model?.id);
 		updateStatus(ctx);
 		if (tokens < threshold) return;
+		// A single turn can jump across both this threshold and blackhole's
+		// global backstop. If we are already at/above the backstop, leave the
+		// compaction to blackhole: triggering both on the same agent_end races
+		// two session.compact() calls, and the loser fails with
+		// "Already compacted".
+		if (tokens >= COMPACT_BACKSTOP_TOKENS) return;
 		if (Date.now() - lastTriggerAt < cfg.cooldownMs) return;
 
 		compactInFlight = true;
