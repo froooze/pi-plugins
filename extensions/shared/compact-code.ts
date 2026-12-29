@@ -27,6 +27,13 @@ export function resolveCodePreviewLines(env: Record<string, string | undefined> 
 
 const FENCE_RE = /^(\s{0,3})(`{3,}|~{3,})(.*)$/;
 
+/** Fence info strings that mark plain text/output rather than code. */
+const NON_CODE_LANGUAGES = new Set(["text", "txt", "plaintext", "plain", "output", "log"]);
+
+function fenceLanguage(info: string): string {
+	return info.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
+}
+
 /**
  * Shorten fenced code blocks longer than `maxLines`. Idempotent: an already
  * shortened block has at most `maxLines` content lines and is left alone.
@@ -42,7 +49,12 @@ export function compactCodeBlocks(markdown: string, maxLines = DEFAULT_CODE_PREV
 			out.push(lines[i]!);
 			continue;
 		}
-		const [, indent, fence] = match;
+		const [, indent, fence, info = ""] = match;
+		// Plain-text/output fences are transcript content, not code; leave them intact.
+		if (NON_CODE_LANGUAGES.has(fenceLanguage(info))) {
+			out.push(lines[i]!);
+			continue;
+		}
 		const fenceChar = fence![0]!;
 		// Find the closing fence: same char, at least as long, only whitespace after.
 		let end = -1;
