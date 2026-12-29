@@ -249,6 +249,15 @@ export function parseAtMs(input: string | number, now: number, tz?: string): num
 		) {
 			return undefined;
 		}
+		// Reject impossible calendar dates (e.g. Feb 31) instead of letting them roll over.
+		const calendar = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+		if (
+			calendar.getUTCFullYear() !== parts.year ||
+			calendar.getUTCMonth() !== parts.month - 1 ||
+			calendar.getUTCDate() !== parts.day
+		) {
+			return undefined;
+		}
 		return wallTimeToEpoch(parts, validateTimeZone(tz));
 	}
 	const parsed = Date.parse(text);

@@ -5,6 +5,9 @@
  */
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import automations from "../extensions/automations.ts";
 import {
@@ -43,6 +46,9 @@ test("parseAtMs handles relative, ISO, and wall-clock times", () => {
 	assert.equal(parseAtMs("2026-01-05T12:00", now, "UTC"), Date.UTC(2026, 0, 5, 12, 0, 0));
 	assert.equal(parseAtMs("not a time", now), undefined);
 	assert.equal(parseAtMs("not a time", now, "UTC"), undefined);
+	// Impossible calendar dates are rejected rather than rolled over.
+	assert.equal(parseAtMs("2026-02-31T09:00", now, "UTC"), undefined);
+	assert.equal(parseAtMs("2026-04-31T09:00", now, "UTC"), undefined);
 });
 
 test("parseTriggerMeta validates and normalizes triggers", () => {
@@ -205,4 +211,158 @@ test("extension registers automation tools and command, and creates a timer", as
 	assert.equal(latestAutomationsState(entries).automations.length, 0);
 
 	await handlers.get("session_shutdown")?.({}, ctx);
+});
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	throw new Error(`Timed out after ${timeoutMs}ms`);
+}
+
+function makeHarness(session = "session-1") {
+	const tools = new Map<string, any>();
+	const commands = new Map<string, any>();
+	const handlers = new Map<string, Function>();
+	const entries: unknown[] = [];
+	const messages: Array<{ text: string; options?: unknown }> = [];
+	const pi = {
+		on(event: string, handler: Function) {
+			handlers.set(event, handler);
+		},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+		registerCommand(name: string, options: any) {
+			commands.set(name, options);
+		},
+		appendEntry(customType: string, data: unknown) {
+			entries.push({ type: "custom", customType, data });
+		},
+		sendUserMessage(text: string, options?: unknown) {
+			messages.push({ text, options });
+		},
+	};
+	automations(pi as any);
+	const ctx = {
+		mode: "tui",
+		hasUI: false,
+		cwd: process.cwd(),
+		isIdle: () => true,
+		sessionManager: {
+			getSessionId: () => session,
+			getBranch: () => entries,
+		},
+	};
+	const state = () => latestAutomationsState(entries);
+	const run = (name: string, params: unknown) =>
+		tools.get(name).execute("call", params, undefined, undefined, ctx);
+	const shutdown = async () => {
+		await handlers.get("session_shutdown")?.({}, ctx);
+	};
+	return { tools, commands, handlers, entries, messages, ctx, state, run, shutdown };
+}
+
+test("a timer fires its shell action and records the output", async () => {
+	const harness = makeHarness("timer-shell");
+	try {
+		await harness.run("automation_create", {
+			name: "shell-timer",
+			trigger: { type: "at", at: "in 40ms" },
+			action: { type: "shell", command: `node -e "console.log('automation-ok')"` },
+		});
+		await waitFor(() => harness.state().automations[0]?.lastRunAt !== undefined);
+		const auto = harness.state().automations[0]!;
+		assert.equal(auto.lastOutcome, "completed");
+		assert.match(auto.lastOutput ?? "", /automation-ok/);
+		assert.equal(auto.runCount, 1);
+		assert.equal(auto.status, "done");
+	} finally {
+		await harness.shutdown();
+	}
+});
+
+test("a timer fires its prompt action into the session", async () => {
+	const harness = makeHarness("timer-prompt");
+	try {
+		await harness.run("automation_create", {
+			name: "ping",
+			trigger: { type: "at", at: "in 40ms" },
+			action: { type: "prompt", prompt: "check the build" },
+		});
+		await waitFor(() => harness.messages.length > 0);
+		assert.match(harness.messages[0]!.text, /\[automation: ping\]/);
+		assert.match(harness.messages[0]!.text, /check the build/);
+		await waitFor(() => harness.state().automations[0]?.lastOutcome === "completed");
+	} finally {
+		await harness.shutdown();
+	}
+});
+
+test("manual run leaves a future `at` automation scheduled", async () => {
+	const harness = makeHarness("manual-run");
+	try {
+		const created = await harness.run("automation_create", {
+			name: "later",
+			trigger: { type: "at", at: "in 1 hour" },
+			action: { type: "prompt", prompt: "later prompt" },
+		});
+		const id = created.details.automation.id;
+		const scheduledFor = harness.state().automations[0]!.nextRunAt;
+		await harness.run("automation_run", { id });
+		const after = harness.state().automations.find((auto) => auto.id === id)!;
+		assert.equal(after.status, "active");
+		assert.equal(after.runCount, 1);
+		assert.equal(after.nextRunAt, scheduledFor);
+		assert.equal(harness.messages.length, 1);
+	} finally {
+		await harness.shutdown();
+	}
+});
+
+test("a file watch fires when the watched file changes", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-automations-watch-"));
+	const file = join(dir, "watched.txt");
+	writeFileSync(file, "one");
+	const harness = makeHarness("watch-change");
+	try {
+		await harness.run("automation_create", {
+			name: "watcher",
+			trigger: { type: "watch", path: file },
+			action: { type: "prompt", prompt: "file changed" },
+		});
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		writeFileSync(file, "two-different");
+		await waitFor(() => (harness.state().automations[0]?.runCount ?? 0) >= 1, 4000);
+		const auto = harness.state().automations[0]!;
+		assert.equal(auto.lastOutcome, "completed");
+		assert.equal(auto.status, "active");
+		assert.match(harness.messages[0]!.text, /file changed/);
+	} finally {
+		await harness.shutdown();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a file watch expires on its own even when the file never changes", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-automations-expire-"));
+	const file = join(dir, "quiet.txt");
+	writeFileSync(file, "quiet");
+	const harness = makeHarness("watch-expire");
+	try {
+		await harness.run("automation_create", {
+			name: "quiet-watch",
+			trigger: { type: "watch", path: file },
+			action: { type: "prompt", prompt: "never" },
+			expires: "in 150ms",
+		});
+		assert.equal(harness.state().automations[0]!.status, "active");
+		await waitFor(() => harness.state().automations[0]?.status === "done", 2000);
+		assert.equal(harness.messages.length, 0);
+	} finally {
+		await harness.shutdown();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

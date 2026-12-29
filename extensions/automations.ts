@@ -37,12 +37,20 @@ const STATUS_KEY = "automations";
 
 interface Runtime {
 	timer?: ReturnType<typeof setTimeout>;
+	expiryTimer?: ReturnType<typeof setTimeout>;
 	watchTimer?: ReturnType<typeof setInterval>;
 	watchSig?: string;
 	busy?: boolean;
 }
 
 const runtimes = new Map<string, Map<string, Runtime>>();
+
+/** Session:automation keys currently executing an action (prevents re-arm/overlap races). */
+const inFlight = new Set<string>();
+
+function inFlightKey(sid: string, id: string): string {
+	return `${sid}:${id}`;
+}
 
 function runtimeFor(sessionID: string): Map<string, Runtime> {
 	let map = runtimes.get(sessionID);
@@ -59,6 +67,7 @@ function clearRuntime(sessionID: string, automationID: string): void {
 	const rt = map.get(automationID);
 	if (!rt) return;
 	if (rt.timer) clearTimeout(rt.timer);
+	if (rt.expiryTimer) clearTimeout(rt.expiryTimer);
 	if (rt.watchTimer) clearInterval(rt.watchTimer);
 	map.delete(automationID);
 	if (map.size === 0) runtimes.delete(sessionID);
@@ -69,6 +78,7 @@ function clearSession(sessionID: string): void {
 	if (!map) return;
 	for (const rt of map.values()) {
 		if (rt.timer) clearTimeout(rt.timer);
+		if (rt.expiryTimer) clearTimeout(rt.expiryTimer);
 		if (rt.watchTimer) clearInterval(rt.watchTimer);
 	}
 	runtimes.delete(sessionID);
@@ -181,6 +191,8 @@ export default function automations(pi: ExtensionAPI) {
 		let changed = false;
 		const updated = state.automations.map((auto) => {
 			if (auto.status !== "active") return auto;
+			// Leave in-flight automations alone; fireAutomation re-syncs when it finishes.
+			if (inFlight.has(inFlightKey(sid, auto.id))) return auto;
 			if (auto.expiresAt !== undefined && now >= auto.expiresAt) {
 				changed = true;
 				const { nextRunAt: _next, ...rest } = auto;
@@ -255,82 +267,124 @@ export default function automations(pi: ExtensionAPI) {
 			});
 		}, WATCH_POLL_MS);
 		rt.watchTimer.unref?.();
+		armExpiryTimer(ctx, sid, auto, rt);
+	}
+
+	function armExpiryTimer(ctx: ExtensionContext, sid: string, auto: Automation, rt: Runtime): void {
+		const expiresAt = auto.expiresAt;
+		if (expiresAt === undefined) return;
+		const delay = Math.max(0, Math.min(expiresAt - Date.now(), MAX_TIMEOUT_MS));
+		rt.expiryTimer = setTimeout(() => {
+			const map = runtimes.get(sid);
+			if (map?.get(auto.id) !== rt) return;
+			rt.expiryTimer = undefined;
+			try {
+				if (Date.now() < expiresAt) {
+					// Slept only the maximum Node timeout; re-sync re-arms toward expiresAt.
+					syncSession(ctx);
+					return;
+				}
+				const state = readState(ctx);
+				const latest = findAutomation(state, auto.id);
+				if (!latest || latest.status !== "active") {
+					syncSession(ctx);
+					return;
+				}
+				const { nextRunAt: _next, ...rest } = latest;
+				const done: Automation = { ...rest, status: "done", updatedAt: Date.now() };
+				writeState(replaceAutomation(state, done));
+				syncSession(ctx);
+			} catch (error) {
+				if (!isStaleCtxError(error)) console.warn(`[automations] expiry timer failed: ${String(error)}`);
+			}
+		}, delay);
+		rt.expiryTimer.unref?.();
 	}
 
 	async function fireAutomation(ctx: ExtensionContext, sid: string, id: string): Promise<void> {
 		const current = sessionId(ctx);
 		if (current !== sid) return;
-		clearRuntime(sid, id);
-		let state = readState(ctx);
-		const auto = findAutomation(state, id);
-		if (!auto || auto.status !== "active") {
-			syncSession(ctx);
-			return;
-		}
-		const now = Date.now();
-		if (auto.expiresAt !== undefined && now >= auto.expiresAt) {
-			const { nextRunAt: _next, ...rest } = auto;
-			const done: Automation = { ...rest, status: "done", updatedAt: now };
-			writeState(replaceAutomation(state, done));
-			syncSession(ctx);
-			return;
-		}
-
-		let outcome: "completed" | "failed" | "skipped" = "completed";
-		let output = "";
+		const key = inFlightKey(sid, id);
+		if (inFlight.has(key)) return;
+		inFlight.add(key);
 		try {
-			if (auto.action.type === "prompt") {
-				if (ctx.mode === "print" || ctx.mode === "json") {
-					outcome = "skipped";
-					output = "prompt actions only run in TUI/RPC sessions";
-				} else {
-					const text = `[automation: ${auto.name}]\n${auto.action.prompt}`;
-					if (ctx.isIdle()) pi.sendUserMessage(text);
-					else pi.sendUserMessage(text, { deliverAs: "followUp" });
-					output = "prompted session";
-				}
-			} else {
-				const result = await execShell(auto.action.command, ctx.cwd, SHELL_TIMEOUT_MS);
-				outcome = result.ok ? "completed" : "failed";
-				output = result.output || (result.ok ? "ok" : "command failed");
-				notify(ctx, `Automation "${auto.name}": ${result.ok ? "ok" : "failed"}${output ? ` — ${output.slice(0, 120)}` : ""}`, result.ok ? "info" : "warning");
+			clearRuntime(sid, id);
+			let state = readState(ctx);
+			const auto = findAutomation(state, id);
+			if (!auto || auto.status !== "active") return;
+			const now = Date.now();
+			if (auto.expiresAt !== undefined && now >= auto.expiresAt) {
+				const { nextRunAt: _next, ...rest } = auto;
+				const done: Automation = { ...rest, status: "done", updatedAt: now };
+				writeState(replaceAutomation(state, done));
+				return;
 			}
-		} catch (error) {
-			outcome = "failed";
-			output = error instanceof Error ? error.message : String(error);
-		}
 
-		// Re-read so an update/pause/delete during an async action is respected.
-		state = readState(ctx);
-		const latest = findAutomation(state, id);
-		if (!latest || latest.status !== "active") {
-			syncSession(ctx);
-			return;
+			let outcome: "completed" | "failed" | "skipped" = "completed";
+			let output = "";
+			try {
+				if (auto.action.type === "prompt") {
+					if (ctx.mode === "print" || ctx.mode === "json") {
+						outcome = "skipped";
+						output = "prompt actions only run in TUI/RPC sessions";
+					} else {
+						const text = `[automation: ${auto.name}]\n${auto.action.prompt}`;
+						if (ctx.isIdle()) pi.sendUserMessage(text);
+						else pi.sendUserMessage(text, { deliverAs: "followUp" });
+						output = "prompted session";
+					}
+				} else {
+					const result = await execShell(auto.action.command, ctx.cwd, SHELL_TIMEOUT_MS);
+					outcome = result.ok ? "completed" : "failed";
+					output = result.output || (result.ok ? "ok" : "command failed");
+					notify(ctx, `Automation "${auto.name}": ${result.ok ? "ok" : "failed"}${output ? ` — ${output.slice(0, 120)}` : ""}`, result.ok ? "info" : "warning");
+				}
+			} catch (error) {
+				outcome = "failed";
+				output = error instanceof Error ? error.message : String(error);
+			}
+
+			// Re-read so an update/pause/delete during an async action is respected.
+			state = readState(ctx);
+			const latest = findAutomation(state, id);
+			if (!latest || latest.status !== "active") return;
+			const finished = Date.now();
+			const isWatch = latest.trigger.type === "watch";
+			const nextTriggerRun = isWatch ? undefined : computeNextRun(latest.trigger, finished);
+			const expired = latest.expiresAt !== undefined && finished >= latest.expiresAt;
+			// An `at` automation stays active after a manual run if its scheduled time is
+			// still in the future; otherwise (missed or just fired) it is done.
+			const atPending =
+				latest.trigger.type === "at" && nextTriggerRun !== undefined && nextTriggerRun > finished;
+			const triggerDone =
+				latest.trigger.type === "at" ? !atPending : !isWatch && nextTriggerRun === undefined;
+			const done = triggerDone || expired;
+			const nextExpiresFirst =
+				!isWatch && nextTriggerRun !== undefined && latest.expiresAt !== undefined && nextTriggerRun >= latest.expiresAt;
+			const next: Automation = {
+				...latest,
+				runCount: latest.runCount + 1,
+				lastRunAt: finished,
+				lastOutcome: outcome,
+				lastOutput: output,
+				updatedAt: finished,
+				...(done || nextExpiresFirst
+					? { status: "done", nextRunAt: undefined }
+					: isWatch
+						? { nextRunAt: undefined }
+						: { nextRunAt: nextTriggerRun }),
+			};
+			const cleanNext: Automation = { ...next };
+			if (cleanNext.nextRunAt === undefined) delete cleanNext.nextRunAt;
+			writeState(replaceAutomation(state, cleanNext));
+		} finally {
+			inFlight.delete(key);
+			try {
+				syncSession(ctx);
+			} catch (error) {
+				if (!isStaleCtxError(error)) console.warn(`[automations] sync after run failed: ${String(error)}`);
+			}
 		}
-		const finished = Date.now();
-		const isWatch = latest.trigger.type === "watch";
-		const nextTriggerRun = isWatch ? undefined : computeNextRun(latest.trigger, finished);
-		const expired = latest.expiresAt !== undefined && finished >= latest.expiresAt;
-		const done = latest.trigger.type === "at" || (!isWatch && nextTriggerRun === undefined) || expired;
-		const nextExpiresFirst =
-			!isWatch && nextTriggerRun !== undefined && latest.expiresAt !== undefined && nextTriggerRun >= latest.expiresAt;
-		const next: Automation = {
-			...latest,
-			runCount: latest.runCount + 1,
-			lastRunAt: finished,
-			lastOutcome: outcome,
-			lastOutput: output,
-			updatedAt: finished,
-			...(done || nextExpiresFirst
-				? { status: "done", nextRunAt: undefined }
-				: isWatch
-					? { nextRunAt: undefined }
-					: { nextRunAt: nextTriggerRun }),
-		};
-		const cleanNext: Automation = { ...next };
-		if (cleanNext.nextRunAt === undefined) delete cleanNext.nextRunAt;
-		writeState(replaceAutomation(state, cleanNext));
-		syncSession(ctx);
 	}
 
 	function createAutomation(
@@ -589,7 +643,8 @@ export default function automations(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "automation_run",
 		label: "Run automation now",
-		description: "Run an active timer automation once now without deleting it. File watches run only on change.",
+		description:
+			"Run an active timer automation once now without deleting it. A future `at` automation stays scheduled; file watches run only on change.",
 		parameters: Type.Object({ id: Type.String({ description: "Automation ID" }) }),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const state = readState(ctx);
