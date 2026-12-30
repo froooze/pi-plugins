@@ -39,7 +39,7 @@ export interface GoalConfig {
 
 export const GOAL_CONFIG_DEFAULTS: GoalConfig = {
 	enabled: true,
-	intervalMs: 300_000,
+	intervalMs: 900_000,
 	answerQuestions: true,
 	maxStalledSpins: 3,
 	checkTimeoutMs: 120_000,
