@@ -158,7 +158,8 @@ test("continuation prompts include objective, tool guidance, completion, and que
 	assert.match(kickoff, /Refactor the parser/);
 	assert.match(kickoff, /todo tool/);
 	assert.match(kickoff, /complete_goal/);
-	assert.match(kickoff, /Awaiting input:/);
+	assert.match(kickoff, /Do not pause or wait for user input/);
+	assert.doesNotMatch(kickoff, /^Awaiting input:/m);
 
 	const continuation = buildContinuation(objective, { stalledSpins: 2 });
 	assert.match(continuation, /Refactor the parser/);
@@ -167,7 +168,7 @@ test("continuation prompts include objective, tool guidance, completion, and que
 	const question = buildQuestionContinuation(objective);
 	assert.match(question, /Refactor the parser/);
 	assert.match(question, /Answer it yourself/);
-	assert.match(question, /Awaiting input:/);
+	assert.match(question, /Do not wait for user input/);
 
 	assert.match(formatCheckLine("npm test").join("\n"), /npm test/);
 	assert.match(buildKickoff(objective, { check: "npm test" }), /npm test/);
@@ -379,6 +380,22 @@ test("aborted/error settle keeps goal active and schedules a recovery continuati
 		assert.equal(latestGoalState(h.entries)?.status, "active");
 		assert.match(h.sent[0]?.message ?? "", /recover and continue/i);
 		assert.match(h.sent[0]?.message ?? "", /run aborted/);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("awaiting-input marker never pauses; it continues as a self-answered question", async () => {
+	const h = setupGoalExtension();
+	try {
+		h.entries.push(stateEntry(createGoalState("finish the task")));
+		h.entries.push(assistantEntry("Awaiting input: need more compute", "stop"));
+		await h.handlers.get("agent_settled")?.({ aborted: false }, h.ctx);
+		await waitFor(() => h.sent.length > 0);
+		assert.equal(latestGoalState(h.entries)?.status, "active");
+		assert.equal(latestGoalState(h.entries)?.awaitingInput, undefined);
+		assert.match(h.sent[0]?.message ?? "", /Answer it yourself/);
+		assert.match(h.sent[0]?.message ?? "", /Do not wait for user input/);
 	} finally {
 		await h.cleanup();
 	}

@@ -291,7 +291,7 @@ export function buildKickoff(objective: string, opts: { check?: string } = {}): 
 		"- Do not stop early for routine decisions: resolve open questions yourself from the objective and repository context, choosing the most reasonable default.",
 		...check,
 		"- When the goal is fully done, call complete_goal with a short summary.",
-		"- Only if truly critical user-only information is missing, end your response with `Awaiting input: <short reason>`.",
+		"- Do not pause or wait for user input; resolve any ambiguity with the most reasonable default and keep working until the acceptance check passes.",
 	].join("\n");
 }
 
@@ -309,7 +309,7 @@ export function buildContinuation(
 		"",
 		`Keep going until the goal is fully satisfied; track tasks with the todo tool and update them as you go.${stalled}`,
 		...formatCheckLine(opts.check),
-		"Resolve routine open questions yourself using the objective and repository context. If you truly need user-only information, end with `Awaiting input: <short reason>`. Otherwise, when done, call complete_goal.",
+		"Resolve routine open questions yourself using the objective and repository context. Do not pause or wait for user input; choose the most reasonable default and keep going. When done, call complete_goal.",
 	].join("\n");
 }
 
@@ -322,7 +322,7 @@ export function buildRecoveryContinuation(objective: string, reason: string, che
 		objective.trim(),
 		"",
 		...formatCheckLine(check),
-		"Track tasks with the todo tool, resolve routine questions yourself, and call complete_goal only when the goal is fully satisfied.",
+		"Track tasks with the todo tool, resolve routine questions yourself without waiting for user input, and call complete_goal only when the goal is fully satisfied.",
 	].join("\n");
 }
 
@@ -362,6 +362,6 @@ export function buildQuestionContinuation(objective: string, check?: string): st
 		"",
 		"Answer it yourself from the goal objective and the repository/conversation context, choose the most reasonable default, and continue the work.",
 		...formatCheckLine(check),
-		"Do not wait for routine preferences. If the answer genuinely requires user-only information, end with `Awaiting input: <short reason>`. When the goal is fully satisfied, call complete_goal.",
+		"Do not wait for user input or emit an `Awaiting input:` marker; choose the most reasonable default and keep working. When the goal is fully satisfied, call complete_goal.",
 	].join("\n");
 }

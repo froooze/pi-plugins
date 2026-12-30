@@ -21,9 +21,10 @@
  * - If the model ends with a routine open question (trailing question mark or
  *   awaiting phrase) and `answerQuestions` is on, the continuation asks the
  *   model to answer it itself from the goal + repository context and continue.
- * - An explicit `Awaiting input:` marker pauses the goal until the user types;
- *   that pause is a question gate, not a kill. Any other human input also
- *   reactivates legacy paused goals unless the user explicitly paused them.
+ * - A question or legacy `Awaiting input:` marker never pauses the goal: the
+ *   continuation asks the model to resolve it itself and keep working. Only an
+ *   explicit `/goal pause` pauses; human input reactivates legacy paused goals
+ *   unless the user explicitly paused them.
  * - Aborts/errors and stalled continuations never kill the goal: they keep it
  *   active and reschedule with bounded exponential backoff. `maxStalledSpins`
  *   only controls when the backoff steps up.
@@ -51,7 +52,6 @@ import {
 	buildRecoveryContinuation,
 	classifyQuestion,
 	createGoalState,
-	extractAwaitReason,
 	hasProgressSince,
 	isNonVoluntaryStop,
 	latestGoalState,
@@ -334,12 +334,10 @@ export default function goalLoop(pi: ExtensionAPI) {
 		tr.retrySpins = 0;
 
 		const question = classifyQuestion(assistant);
-		if (question === "awaiting") {
-			stopLoopForGoal(ctx, id);
-			pauseForInput(ctx, state, extractAwaitReason(assistant?.text ?? ""));
-			return;
-		}
-		if (question === "answerable" && !cfg.answerQuestions) {
+		// `awaiting` is treated like a routine question: the goal agent resolves
+		// it itself. It must never pause the loop waiting for pseudo user input.
+		const needsAnswer = question === "awaiting" || question === "answerable";
+		if (needsAnswer && !cfg.answerQuestions) {
 			stopLoopForGoal(ctx, id);
 			pauseForInput(ctx, state, "open question (auto-answer disabled)");
 			return;
@@ -358,13 +356,12 @@ export default function goalLoop(pi: ExtensionAPI) {
 			);
 		}
 
-		const message =
-			question === "answerable"
-				? buildQuestionContinuation(state.objective, state.check)
-				: buildContinuation(state.objective, {
-						stalledSpins: tr.stalledSpins,
-						check: state.check,
-					});
+		const message = needsAnswer
+			? buildQuestionContinuation(state.objective, state.check)
+			: buildContinuation(state.objective, {
+					stalledSpins: tr.stalledSpins,
+					check: state.check,
+				});
 		tr.lastBoundaryIndex = entries.length;
 		scheduleContinuation(
 			ctx,
