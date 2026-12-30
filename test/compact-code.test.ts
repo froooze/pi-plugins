@@ -30,14 +30,15 @@ test("long fenced blocks keep the first N lines and add a notice", () => {
 
 test("compaction is idempotent", () => {
 	const code = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
-	const input = `\`\`\`\n${code}\n\`\`\``;
+	const input = `\`\`\`ts\n${code}\n\`\`\``;
 	const once = compactCodeBlocks(input, 5);
+	assert.ok(once.includes("25 more lines"));
 	assert.equal(compactCodeBlocks(once, 5), once);
 });
 
-test("plain-text and output fences are never truncated", () => {
+test("plain-text, output, and untagged fences are never truncated", () => {
 	const content = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n");
-	for (const lang of ["text", "TEXT", "txt", "plaintext", "plain", "output", "log", "text title=status"]) {
+	for (const lang of ["", "text", "TEXT", "txt", "plaintext", "plain", "output", "log", "text title=status"]) {
 		const input = `\`\`\`${lang}\n${content}\n\`\`\``;
 		assert.equal(compactCodeBlocks(input, 4), input, lang);
 	}
@@ -45,8 +46,8 @@ test("plain-text and output fences are never truncated", () => {
 
 test("supports tilde fences and ignores unclosed fences", () => {
 	const long = Array.from({ length: 6 }, (_, i) => `x${i}`).join("\n");
-	assert.ok(compactCodeBlocks(`~~~\n${long}\n~~~`, 2).includes("4 more lines"));
-	assert.equal(compactCodeBlocks("```\nno close", 2), "```\nno close");
+	assert.ok(compactCodeBlocks(`~~~ts\n${long}\n~~~`, 2).includes("4 more lines"));
+	assert.equal(compactCodeBlocks("```ts\nno close", 2), "```ts\nno close");
 });
 
 test("preview budget resolution honors off and clamps values", () => {

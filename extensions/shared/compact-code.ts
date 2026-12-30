@@ -34,6 +34,12 @@ function fenceLanguage(info: string): string {
 	return info.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
 }
 
+function isCodeFence(info: string): boolean {
+	const lang = fenceLanguage(info);
+	// Untagged fences are commonly pasted tables/logs; only truncate explicit code languages.
+	return lang !== "" && !NON_CODE_LANGUAGES.has(lang);
+}
+
 /**
  * Shorten fenced code blocks longer than `maxLines`. Idempotent: an already
  * shortened block has at most `maxLines` content lines and is left alone.
@@ -50,8 +56,8 @@ export function compactCodeBlocks(markdown: string, maxLines = DEFAULT_CODE_PREV
 			continue;
 		}
 		const [, indent, fence, info = ""] = match;
-		// Plain-text/output fences are transcript content, not code; leave them intact.
-		if (NON_CODE_LANGUAGES.has(fenceLanguage(info))) {
+		// Plain-text/output and untagged fences are transcript content, not code; leave them intact.
+		if (!isCodeFence(info)) {
 			out.push(lines[i]!);
 			continue;
 		}
