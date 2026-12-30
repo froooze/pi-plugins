@@ -200,6 +200,7 @@ test("settings-defaults.json agrees with the code constants for every target", (
 	assert.equal(targets["goal-loop"]?.backfill?.intervalMs, GOAL_CONFIG_DEFAULTS.intervalMs);
 	assert.equal(targets["goal-loop"]?.backfill?.answerQuestions, GOAL_CONFIG_DEFAULTS.answerQuestions);
 	assert.equal(targets["goal-loop"]?.backfill?.maxStalledSpins, GOAL_CONFIG_DEFAULTS.maxStalledSpins);
+	assert.equal(targets["goal-loop"]?.backfill?.checkTimeoutMs, GOAL_CONFIG_DEFAULTS.checkTimeoutMs);
 
 	// rpiv-todo — enough rows that completed tasks stay visible as struck-through
 	// rows instead of being collapsed into the overflow summary.

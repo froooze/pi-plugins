@@ -39,7 +39,8 @@
         "enabled": true,
         "intervalMs": 300000,
         "answerQuestions": true,
-        "maxStalledSpins": 3
+        "maxStalledSpins": 3,
+        "checkTimeoutMs": 120000
       }
     },
     "rpiv-todo": {

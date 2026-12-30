@@ -17,10 +17,12 @@ export interface GoalState {
 	status: GoalStatus;
 	createdAt: string;
 	updatedAt: string;
-	/** Why the goal is paused (user pause, abort, stall, awaiting input). */
+	/** Why the goal is paused (explicit user pause or awaiting input). */
 	pauseReason?: string;
 	/** True when the pause is waiting on a human answer. */
 	awaitingInput?: boolean;
+	/** Shell command that must exit 0 before complete_goal succeeds. */
+	check?: string;
 }
 
 export interface GoalConfig {
@@ -29,8 +31,10 @@ export interface GoalConfig {
 	intervalMs: number;
 	/** Let the goal agent resolve its own routine open questions. */
 	answerQuestions: boolean;
-	/** Pause after this many continuations without tool progress. */
+	/** After this many stalled continuations, increase the retry delay (never pause). */
 	maxStalledSpins: number;
+	/** Maximum runtime for the stored check command. */
+	checkTimeoutMs: number;
 }
 
 export const GOAL_CONFIG_DEFAULTS: GoalConfig = {
@@ -38,6 +42,7 @@ export const GOAL_CONFIG_DEFAULTS: GoalConfig = {
 	intervalMs: 300_000,
 	answerQuestions: true,
 	maxStalledSpins: 3,
+	checkTimeoutMs: 120_000,
 };
 
 type BranchEntry = {
@@ -48,6 +53,8 @@ type BranchEntry = {
 		role?: unknown;
 		content?: unknown;
 		stopReason?: unknown;
+		toolName?: unknown;
+		details?: unknown;
 	};
 };
 
@@ -59,6 +66,33 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function nowIso(): string {
 	return new Date().toISOString();
+}
+
+export interface ParsedGoalInput {
+	objective?: string;
+	check?: string;
+	error?: string;
+}
+
+/** Parse `/goal <objective> --check <command>` into one complete goal spec. */
+export function parseGoalInput(raw: string): ParsedGoalInput {
+	const text = raw.trim();
+	const marker = /(?:^|\s)--check(?:\s|$)/i.exec(text);
+	if (!marker) {
+		return { error: "Usage: /goal <objective> --check <command>" };
+	}
+	const objective = text.slice(0, marker.index).trim();
+	let check = text.slice(marker.index).replace(/^\s*--check\s*/i, "").trim();
+	if (check.length >= 2) {
+		const first = check[0];
+		const last = check[check.length - 1];
+		if ((first === '"' || first === "'") && first === last) {
+			check = check.slice(1, -1).trim();
+		}
+	}
+	if (!objective) return { error: "Usage: /goal <objective> --check <command> (objective is empty)" };
+	if (!check) return { error: "Usage: /goal <objective> --check <command> (check command is empty)" };
+	return { objective, check };
 }
 
 export function createGoalState(objective: string, now = nowIso()): GoalState {
@@ -82,6 +116,13 @@ export function normalizeGoalState(value: unknown): GoalState | undefined {
 	const updatedAt = typeof raw.updatedAt === "string" ? raw.updatedAt : timestamp;
 	const pauseReason =
 		typeof raw.pauseReason === "string" && raw.pauseReason.trim() ? raw.pauseReason.trim() : undefined;
+	const rawAcceptance = asRecord(raw.acceptance);
+	const check =
+		typeof raw.check === "string" && raw.check.trim()
+			? raw.check.trim()
+			: typeof rawAcceptance?.command === "string" && rawAcceptance.command.trim()
+				? rawAcceptance.command.trim()
+				: undefined;
 	return {
 		version: 1,
 		objective,
@@ -90,6 +131,7 @@ export function normalizeGoalState(value: unknown): GoalState | undefined {
 		updatedAt,
 		...(pauseReason ? { pauseReason } : {}),
 		...(raw.awaitingInput === true ? { awaitingInput: true } : {}),
+		...(check ? { check } : {}),
 	};
 }
 
@@ -127,6 +169,9 @@ export function parseGoalConfig(raw: unknown): GoalConfig {
 	if (typeof obj.answerQuestions === "boolean") cfg.answerQuestions = obj.answerQuestions;
 	if (typeof obj.maxStalledSpins === "number" && Number.isInteger(obj.maxStalledSpins) && obj.maxStalledSpins > 0) {
 		cfg.maxStalledSpins = obj.maxStalledSpins;
+	}
+	if (typeof obj.checkTimeoutMs === "number" && Number.isFinite(obj.checkTimeoutMs) && obj.checkTimeoutMs > 0) {
+		cfg.checkTimeoutMs = Math.floor(obj.checkTimeoutMs);
 	}
 	return cfg;
 }
@@ -231,7 +276,12 @@ export function hasProgressSince(entries: readonly unknown[], index: number): bo
 	return false;
 }
 
-export function buildKickoff(objective: string): string {
+export function formatCheckLine(check: string | undefined): string[] {
+	return check ? [`Acceptance check (must exit 0 before complete_goal): ${check}`] : [];
+}
+
+export function buildKickoff(objective: string, opts: { check?: string } = {}): string {
+	const check = formatCheckLine(opts.check);
 	return [
 		"Goal (autonomous loop):",
 		objective.trim(),
@@ -239,12 +289,16 @@ export function buildKickoff(objective: string): string {
 		"Work autonomously toward this goal until it is fully satisfied.",
 		"- Track multi-step work with the todo tool and mark each task in_progress/completed as you go.",
 		"- Do not stop early for routine decisions: resolve open questions yourself from the objective and repository context, choosing the most reasonable default.",
+		...check,
 		"- When the goal is fully done, call complete_goal with a short summary.",
 		"- Only if truly critical user-only information is missing, end your response with `Awaiting input: <short reason>`.",
 	].join("\n");
 }
 
-export function buildContinuation(objective: string, opts: { stalledSpins?: number } = {}): string {
+export function buildContinuation(
+	objective: string,
+	opts: { stalledSpins?: number; check?: string } = {},
+): string {
 	const stalled =
 		opts.stalledSpins && opts.stalledSpins > 0
 			? `\nNo tool progress was detected in the last ${opts.stalledSpins} continuation${opts.stalledSpins === 1 ? "" : "s"} — use tools and make concrete progress.`
@@ -254,16 +308,60 @@ export function buildContinuation(objective: string, opts: { stalledSpins?: numb
 		objective.trim(),
 		"",
 		`Keep going until the goal is fully satisfied; track tasks with the todo tool and update them as you go.${stalled}`,
+		...formatCheckLine(opts.check),
 		"Resolve routine open questions yourself using the objective and repository context. If you truly need user-only information, end with `Awaiting input: <short reason>`. Otherwise, when done, call complete_goal.",
 	].join("\n");
 }
 
-export function buildQuestionContinuation(objective: string): string {
+export function buildRecoveryContinuation(objective: string, reason: string, check?: string): string {
+	return [
+		"[Goal loop] The previous run ended before the goal was complete:",
+		reason.trim() || "run did not settle normally",
+		"",
+		"The goal is still active. Do not stop; recover and continue working toward:",
+		objective.trim(),
+		"",
+		...formatCheckLine(check),
+		"Track tasks with the todo tool, resolve routine questions yourself, and call complete_goal only when the goal is fully satisfied.",
+	].join("\n");
+}
+
+export interface OpenTodoTask {
+	id: number;
+	subject: string;
+	status: string;
+}
+
+/** Open tasks from the latest persisted `rpiv-todo` snapshot (unknown statuses count as open). */
+export function latestOpenTodoTasks(branch: Iterable<unknown>): OpenTodoTask[] {
+	let latest: OpenTodoTask[] = [];
+	for (const entry of branch as Iterable<BranchEntry>) {
+		if (entry?.type !== "message") continue;
+		const msg = entry.message;
+		if (msg?.role !== "toolResult" || msg.toolName !== "todo") continue;
+		const details = asRecord(msg.details);
+		const tasks = details?.tasks;
+		if (!Array.isArray(tasks)) continue;
+		const open: OpenTodoTask[] = [];
+		for (const raw of tasks) {
+			const task = asRecord(raw);
+			if (!task || typeof task.id !== "number" || typeof task.subject !== "string") continue;
+			const status = typeof task.status === "string" ? task.status : "pending";
+			if (status === "completed" || status === "deleted") continue;
+			open.push({ id: task.id, subject: task.subject, status });
+		}
+		latest = open;
+	}
+	return latest;
+}
+
+export function buildQuestionContinuation(objective: string, check?: string): string {
 	return [
 		"[Goal loop] Your previous response ended with an open question:",
 		objective.trim(),
 		"",
 		"Answer it yourself from the goal objective and the repository/conversation context, choose the most reasonable default, and continue the work.",
+		...formatCheckLine(check),
 		"Do not wait for routine preferences. If the answer genuinely requires user-only information, end with `Awaiting input: <short reason>`. When the goal is fully satisfied, call complete_goal.",
 	].join("\n");
 }

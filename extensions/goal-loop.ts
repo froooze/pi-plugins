@@ -5,11 +5,12 @@
  * (use `rpiv-todo`'s `todo` tool), no ledger, no auditor, no separate sched.
  *
  * Commands:
- *   /goal <objective>       start or replace the goal and kick off work
+ *   /goal <objective> --check <command>  start/replace the complete goal
  *   /goal                  show status (same as /goal status)
  *   /goal pause            stop auto-continuations
  *   /goal resume           resume an active/paused goal and kick it off
  *   /goal stop             clear the goal
+ *   /goal check <command>  update the check on an existing goal
  *   /goal interval <ms>    set the delay between auto-continuations (0=immediate)
  *   /goal questions on|off control auto-answering of routine open questions
  *
@@ -20,17 +21,24 @@
  * - If the model ends with a routine open question (trailing question mark or
  *   awaiting phrase) and `answerQuestions` is on, the continuation asks the
  *   model to answer it itself from the goal + repository context and continue.
- * - An explicit `Awaiting input:` marker is a hard stop: the goal pauses
- *   awaiting a human answer and auto-resumes when the user types.
- * - Completion is explicit through the `complete_goal` tool. Abort/error pauses
- *   the goal. `maxStalledSpins` consecutive continuations without a tool call
- *   pause the goal rather than spinning forever.
+ * - An explicit `Awaiting input:` marker pauses the goal until the user types;
+ *   that pause is a question gate, not a kill. Any other human input also
+ *   reactivates legacy paused goals unless the user explicitly paused them.
+ * - Aborts/errors and stalled continuations never kill the goal: they keep it
+ *   active and reschedule with bounded exponential backoff. `maxStalledSpins`
+ *   only controls when the backoff steps up.
+ * - Session start/tree navigation re-arms an active goal instead of dropping
+ *   the loop; a timer that fires while busy requeues itself.
+ * - Completion is explicit through `complete_goal`, which refuses to finish
+ *   while any `rpiv-todo` task is still open, without a stored check, or while
+ *   the stored check command exits non-zero.
  *
  * TUI-only, like todo-reconcile: headless/print/RPC sessions must not receive
  * unsolicited turns.
  *
  * Config: `<agentDir>/goal-loop.json` (or `$PI_CODING_AGENT_DIR/goal-loop.json`).
  */
+import { exec } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -40,14 +48,17 @@ import {
 	buildContinuation,
 	buildKickoff,
 	buildQuestionContinuation,
+	buildRecoveryContinuation,
 	classifyQuestion,
 	createGoalState,
 	extractAwaitReason,
 	hasProgressSince,
 	isNonVoluntaryStop,
 	latestGoalState,
+	latestOpenTodoTasks,
 	lastAssistantInfo,
 	parseGoalConfig,
+	parseGoalInput,
 	type GoalConfig,
 	type GoalState,
 } from "./shared/goal.ts";
@@ -89,6 +100,46 @@ interface Transient {
 	timer?: ReturnType<typeof setTimeout>;
 	lastBoundaryIndex?: number;
 	stalledSpins: number;
+	retrySpins: number;
+	warnedStall: boolean;
+}
+
+const MAX_BACKOFF_MULTIPLIER = 8;
+
+function backoffDelay(baseMs: number, stalledSpins: number, threshold: number): number {
+	if (baseMs <= 0 || stalledSpins <= 0) return Math.max(0, baseMs);
+	const steps = Math.floor(stalledSpins / Math.max(1, threshold));
+	const multiplier = Math.min(2 ** Math.min(steps, 3), MAX_BACKOFF_MULTIPLIER);
+	return baseMs * multiplier;
+}
+
+interface CheckResult {
+	ok: boolean;
+	exitCode: number | null;
+	output: string;
+	timedOut: boolean;
+}
+
+const CHECK_OUTPUT_TAIL = 4000;
+
+function runGoalCheck(command: string, cwd: string, timeoutMs: number): Promise<CheckResult> {
+	return new Promise((resolve) => {
+		exec(
+			command,
+			{ cwd, timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true },
+			(error, stdout, stderr) => {
+				const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
+				const err = error as (Error & { code?: unknown; killed?: boolean }) | null;
+				const exitCode = !error ? 0 : typeof err?.code === "number" ? err.code : null;
+				resolve({
+					ok: !error,
+					exitCode,
+					output: output.length > CHECK_OUTPUT_TAIL ? `…${output.slice(-CHECK_OUTPUT_TAIL)}` : output,
+					timedOut: Boolean(err?.killed),
+				});
+			},
+		);
+	});
 }
 
 function sessionId(ctx: ExtensionContext): string | undefined {
@@ -130,12 +181,14 @@ export default function goalLoop(pi: ExtensionAPI) {
 		clearTimer(id);
 		state.lastBoundaryIndex = undefined;
 		state.stalledSpins = 0;
+		state.retrySpins = 0;
+		state.warnedStall = false;
 	}
 
 	function transient(id: string): Transient {
 		let state = states.get(id);
 		if (!state) {
-			state = { stalledSpins: 0 };
+			state = { stalledSpins: 0, retrySpins: 0, warnedStall: false };
 			states.set(id, state);
 		}
 		return state;
@@ -189,6 +242,7 @@ export default function goalLoop(pi: ExtensionAPI) {
 		};
 		if (!("pauseReason" in patch)) delete next.pauseReason;
 		if (!("awaitingInput" in patch)) delete next.awaitingInput;
+		if ("check" in patch && !patch.check) delete next.check;
 		writeState(ctx, next);
 		return next;
 	}
@@ -221,9 +275,13 @@ export default function goalLoop(pi: ExtensionAPI) {
 				if (tr.timer) {
 					tr.timer = undefined;
 				}
-				if (ctx.mode !== "tui" || !ctx.isIdle()) return;
+				if (ctx.mode !== "tui") return;
 				const current = latestGoalState(branchEntries(ctx));
 				if (!current || current.status !== "active") return;
+				if (!ctx.isIdle()) {
+					scheduleContinuation(ctx, id, current, message, delayMs);
+					return;
+				}
 				pi.sendUserMessage(message);
 			} catch (e) {
 				if (!isStaleCtxError(e)) {
@@ -255,16 +313,25 @@ export default function goalLoop(pi: ExtensionAPI) {
 			return;
 		}
 
+		const tr = transient(id);
 		const assistant = lastAssistantInfo(entries);
 		if (event.aborted || isNonVoluntaryStop(assistant?.stopReason)) {
 			const reason = event.aborted
 				? "run aborted"
 				: `run stopped (${assistant?.stopReason ?? "unknown"})`;
-			stopLoopForGoal(ctx, id);
-			updateState(ctx, state, { status: "paused", pauseReason: reason });
-			notify(ctx, `Goal paused: ${reason}.`, "warning");
+			tr.retrySpins += 1;
+			tr.lastBoundaryIndex = entries.length;
+			const delay = backoffDelay(cfg.intervalMs, tr.retrySpins, 1);
+			scheduleContinuation(
+				ctx,
+				id,
+				state,
+				buildRecoveryContinuation(state.objective, reason, state.check),
+				delay,
+			);
 			return;
 		}
+		tr.retrySpins = 0;
 
 		const question = classifyQuestion(assistant);
 		if (question === "awaiting") {
@@ -278,33 +345,41 @@ export default function goalLoop(pi: ExtensionAPI) {
 			return;
 		}
 
-		const tr = transient(id);
 		const progressed =
 			tr.lastBoundaryIndex === undefined || hasProgressSince(entries, tr.lastBoundaryIndex);
 		tr.stalledSpins = progressed ? 0 : tr.stalledSpins + 1;
-		if (tr.stalledSpins >= cfg.maxStalledSpins) {
-			stopLoopForGoal(ctx, id);
-			updateState(ctx, state, {
-				status: "paused",
-				pauseReason: `no progress after ${tr.stalledSpins} continuations`,
-			});
-			notify(ctx, `Goal paused: no tool progress after ${tr.stalledSpins} continuations.`, "warning");
-			return;
+		if (progressed) tr.warnedStall = false;
+		if (!progressed && tr.stalledSpins === cfg.maxStalledSpins && !tr.warnedStall) {
+			tr.warnedStall = true;
+			notify(
+				ctx,
+				`Goal still active after ${tr.stalledSpins} stalled continuations; backing off and continuing.`,
+				"warning",
+			);
 		}
 
 		const message =
 			question === "answerable"
-				? buildQuestionContinuation(state.objective)
-				: buildContinuation(state.objective, { stalledSpins: tr.stalledSpins });
+				? buildQuestionContinuation(state.objective, state.check)
+				: buildContinuation(state.objective, {
+						stalledSpins: tr.stalledSpins,
+						check: state.check,
+					});
 		tr.lastBoundaryIndex = entries.length;
-		scheduleContinuation(ctx, id, state, message, cfg.intervalMs);
+		scheduleContinuation(
+			ctx,
+			id,
+			state,
+			message,
+			backoffDelay(cfg.intervalMs, tr.stalledSpins, cfg.maxStalledSpins),
+		);
 	}
 
 	pi.registerTool({
 		name: "complete_goal",
 		label: "Complete goal",
 		description:
-			"Mark the active /goal objective complete. Call only when the whole goal is satisfied; include a concise summary of what was done.",
+			"Mark the active /goal objective complete. Call only when the whole goal is satisfied and the stored check command exits 0; include a concise summary of what was done.",
 		parameters: Type.Object({
 			summary: Type.Optional(Type.String({ description: "Short summary of the completed work" })),
 		}),
@@ -317,22 +392,66 @@ export default function goalLoop(pi: ExtensionAPI) {
 					details: {},
 				};
 			}
+			const openTasks = latestOpenTodoTasks(entries);
+			const checkCommand = current.check;
+			const blockers: string[] = [];
+			if (openTasks.length > 0) {
+				const shown = openTasks
+					.slice(0, 10)
+					.map((t) => `#${t.id} [${t.status}] ${t.subject}`)
+					.join("\n");
+				const more = openTasks.length > 10 ? `\n…and ${openTasks.length - 10} more` : "";
+				blockers.push(`${openTasks.length} todo task(s) are still open:\n${shown}${more}`);
+			}
+			if (!checkCommand) {
+				blockers.push("no check is stored. Set one with `/goal check <command>`.");
+			}
+			if (blockers.length > 0) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Goal not marked complete:\n- ${blockers.join("\n- ")}\nFix these, then call complete_goal again.`,
+						},
+					],
+					details: { objective: current.objective, openTasks, check: checkCommand },
+				};
+			}
+
 			const summary = typeof params.summary === "string" ? params.summary.trim() : "";
+			const cfg = loadConfig();
+			const checkResult = await runGoalCheck(checkCommand, ctx.cwd, cfg.checkTimeoutMs);
+			if (!checkResult.ok) {
+				const status = checkResult.timedOut
+					? `timed out after ${cfg.checkTimeoutMs}ms`
+					: `exited with code ${checkResult.exitCode ?? "unknown"}`;
+				const output = checkResult.output ? `\nOutput:\n${checkResult.output}` : "";
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Goal not marked complete: check ${status}.\nCommand: ${checkCommand}${output}\nFix the failure and call complete_goal again.`,
+						},
+					],
+					details: { objective: current.objective, check: checkCommand, result: checkResult },
+				};
+			}
+
 			updateState(ctx, current, { status: "complete" });
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Goal marked complete${summary ? `: ${summary}` : ""}. Stop now; do not start another tool call.`,
+						text: `Goal marked complete (check passed: ${checkCommand})${summary ? `: ${summary}` : ""}. Stop now; do not start another tool call.`,
 					},
 				],
-				details: { objective: current.objective, summary },
+				details: { objective: current.objective, summary, check: checkCommand, result: checkResult },
 			};
 		},
 	});
 
 	const goalCommand = {
-		description: "Run a lightweight persistent goal loop: /goal [status|pause|resume|stop|interval <ms>|questions on|off|<objective>]",
+		description: "Run a sticky persistent goal loop: /goal <objective> --check <command> (or /goal [status|pause|resume|stop|interval <ms>|questions on|off|check <cmd>])",
 		// Hide Pi's noisy `[u:git:github.com/...]` autocomplete tag for /goal.
 		hideSourceTag: true,
 		handler: async (args, ctx) => {
@@ -345,7 +464,7 @@ export default function goalLoop(pi: ExtensionAPI) {
 				const lines = [
 					"goal-loop",
 					`config: ${configPath()}`,
-					`enabled=${cfg.enabled} intervalMs=${cfg.intervalMs} answerQuestions=${cfg.answerQuestions} maxStalledSpins=${cfg.maxStalledSpins}`,
+					`enabled=${cfg.enabled} intervalMs=${cfg.intervalMs} answerQuestions=${cfg.answerQuestions} maxStalledSpins=${cfg.maxStalledSpins} checkTimeoutMs=${cfg.checkTimeoutMs}`,
 				];
 				if (!state) {
 					lines.push("No goal set.");
@@ -354,6 +473,7 @@ export default function goalLoop(pi: ExtensionAPI) {
 						`status=${state.status}${state.awaitingInput ? " (awaiting input)" : ""}`,
 						`objective: ${state.objective}`,
 						...(state.pauseReason ? [`pauseReason: ${state.pauseReason}`] : []),
+						`check: ${state.check ?? "(missing)"}`,
 					);
 				}
 				ctx.ui.notify(lines.join("\n"), "info");
@@ -385,7 +505,13 @@ export default function goalLoop(pi: ExtensionAPI) {
 				if (ctx.isIdle() && id) {
 					const tr = transient(id);
 					tr.lastBoundaryIndex = branchEntries(ctx).length;
-					scheduleContinuation(ctx, id, next, buildContinuation(next.objective), 0);
+					scheduleContinuation(
+						ctx,
+						id,
+						next,
+						buildContinuation(next.objective, { check: next.check }),
+						0,
+					);
 				}
 				return;
 			}
@@ -396,6 +522,27 @@ export default function goalLoop(pi: ExtensionAPI) {
 				if (state) updateState(ctx, state, { status: "cleared", pauseReason: "cleared by user" });
 				renderStatus(ctx, undefined);
 				ctx.ui.notify("Goal cleared.", "info");
+				return;
+			}
+
+			const checkMatch = /^check(?:\s+([\s\S]*))?$/i.exec(raw);
+			if (checkMatch) {
+				const state = latestGoalState(branchEntries(ctx));
+				if (!state || (state.status !== "active" && state.status !== "paused")) {
+					ctx.ui.notify("No active or paused goal to attach a check to.", "warning");
+					return;
+				}
+				const value = (checkMatch[1] ?? "").trim();
+				if (!value) {
+					ctx.ui.notify(`check: ${state.check ?? "(none)"}`, "info");
+					return;
+				}
+				if (value.toLowerCase() === "clear" || value.toLowerCase() === "none") {
+					ctx.ui.notify("A goal must have a check. Use /goal stop to end the goal or set a new check.", "warning");
+					return;
+				}
+				updateState(ctx, state, { check: value });
+				ctx.ui.notify(`Check set: ${value}`, "info");
 				return;
 			}
 
@@ -434,17 +581,22 @@ export default function goalLoop(pi: ExtensionAPI) {
 				return;
 			}
 
-			// Start/replace a goal.
+			// Start/replace a goal. The spec must be complete: objective + check.
+			const parsed = parseGoalInput(raw);
+			if (parsed.error) {
+				ctx.ui.notify(parsed.error, "error");
+				return;
+			}
 			const id = sessionId(ctx);
 			stopLoopForGoal(ctx, id);
-			const state = createGoalState(raw);
+			const state: GoalState = { ...createGoalState(parsed.objective ?? raw), check: parsed.check };
 			writeState(ctx, state);
 			const cfg = loadConfig();
 			ctx.ui.notify(
-				`Goal started (intervalMs=${cfg.intervalMs}, answerQuestions=${cfg.answerQuestions}).`,
+				`Goal started (check: ${state.check}; intervalMs=${cfg.intervalMs}, answerQuestions=${cfg.answerQuestions}).`,
 				"info",
 			);
-			const kickoff = buildKickoff(raw);
+			const kickoff = buildKickoff(state.objective, { check: state.check });
 			if (ctx.isIdle()) pi.sendUserMessage(kickoff);
 			else pi.sendUserMessage(kickoff, { deliverAs: "followUp" });
 		},
@@ -469,7 +621,7 @@ export default function goalLoop(pi: ExtensionAPI) {
 			clearTimer(id);
 			resetTransient(id);
 			const state = latestGoalState(branchEntries(ctx));
-			if (state?.status === "paused" && state.awaitingInput) {
+			if (state?.status === "paused" && state.pauseReason !== "paused by user") {
 				updateState(ctx, state, { status: "active" });
 			}
 		} catch (e) {
@@ -479,11 +631,29 @@ export default function goalLoop(pi: ExtensionAPI) {
 		}
 	});
 
+	function rearmActiveGoal(ctx: ExtensionContext): void {
+		const id = sessionId(ctx);
+		stopLoopForGoal(ctx, id);
+		const entries = branchEntries(ctx);
+		const state = latestGoalState(entries);
+		renderStatus(ctx, state);
+		if (!id || !state || state.status !== "active") return;
+		const cfg = loadConfig();
+		if (!cfg.enabled || ctx.mode !== "tui") return;
+		const tr = transient(id);
+		tr.lastBoundaryIndex = entries.length;
+		scheduleContinuation(
+			ctx,
+			id,
+			state,
+			buildContinuation(state.objective, { check: state.check }),
+			cfg.intervalMs,
+		);
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
 		try {
-			const id = sessionId(ctx);
-			stopLoopForGoal(ctx, id);
-			renderStatus(ctx, latestGoalState(branchEntries(ctx)));
+			rearmActiveGoal(ctx);
 		} catch (e) {
 			if (!isStaleCtxError(e)) {
 				console.warn(`[goal-loop] session start failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -493,9 +663,7 @@ export default function goalLoop(pi: ExtensionAPI) {
 
 	pi.on("session_tree", async (_event, ctx) => {
 		try {
-			const id = sessionId(ctx);
-			stopLoopForGoal(ctx, id);
-			renderStatus(ctx, latestGoalState(branchEntries(ctx)));
+			rearmActiveGoal(ctx);
 		} catch (e) {
 			if (!isStaleCtxError(e)) {
 				console.warn(`[goal-loop] tree navigation failed: ${e instanceof Error ? e.message : String(e)}`);
