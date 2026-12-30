@@ -4,7 +4,7 @@
  * Run: node --experimental-strip-types --no-warnings --test test/goal-loop.test.ts
  */
 import { strict as assert } from "node:assert";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -365,6 +365,27 @@ test("/goal check updates and shows the check on an existing goal", async () => 
 		await command.handler("check clear", h.ctx);
 		assert.equal(latestGoalState(h.entries)?.check, "echo ok");
 		assert.match(h.notices.at(-1) ?? "", /must have a check/i);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("/goal interval takes minutes and stores milliseconds", async () => {
+	const h = setupGoalExtension();
+	try {
+		const command = h.commands.get("goal");
+		await command.handler("interval 5", h.ctx);
+		assert.equal(JSON.parse(readFileSync(join(h.dir, "goal-loop.json"), "utf8")).intervalMs, 300_000);
+		assert.match(h.notices.at(-1) ?? "", /interval=5min/);
+
+		await command.handler("interval", h.ctx);
+		assert.match(h.notices.at(-1) ?? "", /interval=5min/);
+
+		await command.handler("interval 0.5", h.ctx);
+		assert.equal(JSON.parse(readFileSync(join(h.dir, "goal-loop.json"), "utf8")).intervalMs, 30_000);
+
+		await command.handler("interval -1", h.ctx);
+		assert.match(h.notices.at(-1) ?? "", /Usage: \/goal interval <minutes>/);
 	} finally {
 		await h.cleanup();
 	}

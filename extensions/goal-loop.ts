@@ -11,7 +11,7 @@
  *   /goal resume           resume an active/paused goal and kick it off
  *   /goal stop             clear the goal
  *   /goal check <command>  update the check on an existing goal
- *   /goal interval <ms>    set the delay between auto-continuations (0=immediate)
+ *   /goal interval <min>   set the delay between auto-continuations in minutes (0=immediate)
  *   /goal questions on|off control auto-answering of routine open questions
  *
  * Loop policy:
@@ -448,7 +448,7 @@ export default function goalLoop(pi: ExtensionAPI) {
 	});
 
 	const goalCommand = {
-		description: "Run a sticky persistent goal loop: /goal <objective> --check <command> (or /goal [status|pause|resume|stop|interval <ms>|questions on|off|check <cmd>])",
+		description: "Run a sticky persistent goal loop: /goal <objective> --check <command> (or /goal [status|pause|resume|stop|interval <minutes>|questions on|off|check <cmd>])",
 		// Hide Pi's noisy `[u:git:github.com/...]` autocomplete tag for /goal.
 		hideSourceTag: true,
 		handler: async (args, ctx) => {
@@ -461,7 +461,7 @@ export default function goalLoop(pi: ExtensionAPI) {
 				const lines = [
 					"goal-loop",
 					`config: ${configPath()}`,
-					`enabled=${cfg.enabled} intervalMs=${cfg.intervalMs} answerQuestions=${cfg.answerQuestions} maxStalledSpins=${cfg.maxStalledSpins} checkTimeoutMs=${cfg.checkTimeoutMs}`,
+					`enabled=${cfg.enabled} interval=${cfg.intervalMs / 60_000}min answerQuestions=${cfg.answerQuestions} maxStalledSpins=${cfg.maxStalledSpins} checkTimeoutMs=${cfg.checkTimeoutMs}`,
 				];
 				if (!state) {
 					lines.push("No goal set.");
@@ -547,17 +547,17 @@ export default function goalLoop(pi: ExtensionAPI) {
 				const value = raw.slice("interval".length).trim();
 				const cfg = loadConfig();
 				if (!value) {
-					ctx.ui.notify(`goal-loop intervalMs=${cfg.intervalMs}`, "info");
+					ctx.ui.notify(`goal-loop interval=${cfg.intervalMs / 60_000}min`, "info");
 					return;
 				}
 				const parsed = Number(value);
 				if (!Number.isFinite(parsed) || parsed < 0) {
-					ctx.ui.notify("Usage: /goal interval <milliseconds> (0 = immediate)", "error");
+					ctx.ui.notify("Usage: /goal interval <minutes> (0 = immediate)", "error");
 					return;
 				}
-				const next = { ...cfg, intervalMs: Math.floor(parsed) };
+				const next = { ...cfg, intervalMs: Math.round(parsed * 60_000) };
 				saveConfig(next);
-				ctx.ui.notify(`goal-loop intervalMs=${next.intervalMs}.`, "info");
+				ctx.ui.notify(`goal-loop interval=${next.intervalMs / 60_000}min.`, "info");
 				return;
 			}
 
@@ -590,7 +590,7 @@ export default function goalLoop(pi: ExtensionAPI) {
 			writeState(ctx, state);
 			const cfg = loadConfig();
 			ctx.ui.notify(
-				`Goal started (check: ${state.check}; intervalMs=${cfg.intervalMs}, answerQuestions=${cfg.answerQuestions}).`,
+				`Goal started (check: ${state.check}; interval=${cfg.intervalMs / 60_000}min, answerQuestions=${cfg.answerQuestions}).`,
 				"info",
 			);
 			const kickoff = buildKickoff(state.objective, { check: state.check });
