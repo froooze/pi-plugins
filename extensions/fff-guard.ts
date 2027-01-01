@@ -38,9 +38,31 @@
  * (or the builtin `grep`/`find` tools when not in FFF override mode),
  * which handle absolute outside-workspace paths without an index.
  */
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { parse, resolve } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+/** Pi-Bolt ships a `pi-bolt.txt` beside its executable. */
+export function isPiBoltInstall(execDir: string): boolean {
+	return existsSync(join(execDir, "pi-bolt.txt"));
+}
+
+/**
+ * Pi-Bolt's default build runs on Bun without JIT, so `bun:ffi` is unavailable
+ * and pi-fff's `@ff-labs/fff-bun` import fails. pi-fff's sdk.ts reuses
+ * `globalThis.__fffSdkPromiseGlobal` when set; prime it with the Node SDK
+ * (`@ff-labs/fff-node`, which works under Pi-Bolt's Bun runtime). On regular
+ * Node Pi this does nothing.
+ */
+export function installPiBoltFffNodeSdk(execDir: string = dirname(process.execPath)): void {
+	if (!isPiBoltInstall(execDir)) return;
+	const g = globalThis as Record<string, unknown>;
+	if (g.__fffSdkPromiseGlobal) return;
+	g.__fffSdkPromiseGlobal = import("@ff-labs/fff-node");
+}
+
+installPiBoltFffNodeSdk();
 
 function isFsRoot(dir: string): boolean {
 	const resolved = resolve(dir);

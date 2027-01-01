@@ -9,9 +9,12 @@
  * Run: node --experimental-strip-types --no-warnings --test test/pi-upgrade.test.ts
  */
 import { strict as assert } from "node:assert";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
-import piUpgrade, { npmInvocation, parseOptions } from "../extensions/pi-upgrade.ts";
+import piUpgrade, { isPiBoltInstall, npmInvocation, parseOptions } from "../extensions/pi-upgrade.ts";
 
 test("parses the existing flags", () => {
 	assert.deepEqual(parseOptions("--check --offline --force"), {
@@ -91,4 +94,15 @@ test("registers /pi-upgrade with the extension-aware description and completions
 	assert.ok(values.includes("--no-pins"));
 	assert.ok(values.includes("--no-models"));
 	assert.ok(values.includes("--check"));
+});
+
+test("isPiBoltInstall detects the Pi-Bolt marker file", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-upgrade-bolt-"));
+	try {
+		assert.equal(isPiBoltInstall(dir), false);
+		writeFileSync(join(dir, "pi-bolt.txt"), "Pi-Bolt 1.7.4\n", "utf8");
+		assert.equal(isPiBoltInstall(dir), true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

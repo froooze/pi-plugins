@@ -80,6 +80,14 @@ function readConfiguredRepo(): string | undefined {
  * No machine-specific path is baked in: a from-source (npm-linked) pi is
  * self-locating, and anything else opts in via env or config.
  */
+/** Pi-Bolt ships a `pi-bolt.txt` beside its executable/package; Pi source installs do not. */
+export function isPiBoltInstall(packageDir: string = getPackageDir()): boolean {
+	return existsSync(join(packageDir, "pi-bolt.txt"));
+}
+
+export const PI_BOLT_UPGRADE_MESSAGE =
+	"/pi-upgrade manages the froooze/pi Node source checkout and is not used on Pi-Bolt. Update Pi-Bolt with `pi-bolt update` (or `pi-bolt update --extensions`).";
+
 export function resolveRepo(): string | undefined {
 	const fromEnv = process.env.PI_UPGRADE_REPO?.trim();
 	if (fromEnv) return fromEnv;
@@ -678,6 +686,10 @@ export default function piUpgrade(pi: ExtensionAPI): void {
 			return matches.length > 0 ? matches.map((value) => ({ value, label: value })) : null;
 		},
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
+			if (isPiBoltInstall()) {
+				ctx.ui.notify(PI_BOLT_UPGRADE_MESSAGE, "info");
+				return;
+			}
 			let options: UpgradeOptions & { help?: boolean };
 			try {
 				options = parseOptions(args);

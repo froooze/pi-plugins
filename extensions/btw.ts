@@ -71,7 +71,7 @@
 import { spawn } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
 // ============================================================================
@@ -139,6 +139,8 @@ export function buildEnvExports(env: NodeJS.ProcessEnv): string {
 export interface LauncherScriptOptions {
 	node: string;
 	entry: string;
+	/** Run `entry` directly (compiled executable) instead of `node entry`. */
+	direct?: boolean;
 	cwd: string;
 	/** Environment to restore inside the new window (defaults to none). */
 	env?: NodeJS.ProcessEnv;
@@ -170,9 +172,16 @@ export function buildLauncherScript(opts: LauncherScriptOptions): string {
 	}
 	const flags = opts.piFlags && opts.piFlags.length > 0 ? ` ${opts.piFlags.map(shellQuote).join(" ")}` : "";
 	const cwdError = shellQuote(`working directory not found: ${opts.cwd}`);
+	// Node runs Pi's JS entry (`node cli.js`). A compiled Pi/Pi-Bolt binary is
+	// its own executable (resolvePiLaunch yields node === entry): running it as
+	// Node's script argument would pass the binary path as stray prompt text.
+	const invoke =
+		opts.direct || opts.node === opts.entry
+			? `${shellQuote(opts.entry)} --fork "$1"`
+			: `${shellQuote(opts.node)} ${shellQuote(opts.entry)} --fork "$1"`;
 	lines.push(
 		`cd ${shellQuote(opts.cwd)} || { pause ${cwdError}; rm -rf -- "$dir"; exit 1; }`,
-		`${shellQuote(opts.node)} ${shellQuote(opts.entry)} --fork "$1"${flags} -- "$(cat "$2")"`,
+		`${invoke}${flags} -- "$(cat "$2")"`,
 		"status=$?",
 		'if [ "$status" -ne 0 ]; then',
 		'\tpause "pi exited with status $status"',
@@ -205,10 +214,17 @@ export function findExecutable(name: string, env: NodeJS.ProcessEnv = process.en
 }
 
 export interface PiLaunch {
-	/** Absolute `node` binary that runs Pi's entry script. */
+	/** Absolute `node` binary that runs Pi's entry script (or the executable when `direct`). */
 	node: string;
-	/** Absolute Pi entry script (`cli.js` / bundle). */
+	/** Absolute Pi entry script (`cli.js` / bundle), or the executable when `direct`. */
 	entry: string;
+	/** Entry is a standalone executable to run directly, not a JS script for `node`. */
+	direct?: boolean;
+}
+
+/** Pi-Bolt ships `pi-bolt.txt` beside its standalone executable. */
+export function isCompiledPiExecutable(path: string): boolean {
+	return existsSync(join(dirname(path), "pi-bolt.txt"));
 }
 
 /** Resolve a bare name or path to an existing file, following symlinks. */
@@ -226,10 +242,10 @@ function resolveExisting(spec: string | undefined, env: NodeJS.ProcessEnv): stri
 /** Extensions `node` cannot execute directly; skip such a self-entry. */
 const NON_RUNNABLE_ENTRY = /\.(ts|tsx|mts|cts)$/i;
 
-/** This process's own entry, unless it is TypeScript or missing. */
+/** This process's own entry, unless it is TypeScript, virtual (compiled binary), or missing. */
 function resolveSelfEntry(env: NodeJS.ProcessEnv): string | undefined {
 	const self = process.argv[1];
-	if (!self || NON_RUNNABLE_ENTRY.test(self)) return undefined;
+	if (!self || NON_RUNNABLE_ENTRY.test(self) || self.includes("$bunfs") || self.includes("~BUN")) return undefined;
 	return resolveExisting(self, env);
 }
 
@@ -242,8 +258,16 @@ function resolveSelfEntry(env: NodeJS.ProcessEnv): string | undefined {
 export function resolvePiLaunch(env: NodeJS.ProcessEnv = process.env): PiLaunch | undefined {
 	const node = process.execPath;
 	if (!node || !existsSync(node)) return undefined;
-	const entry =
-		resolveExisting(env[BTW_PI_ENV]?.trim(), env) ?? resolveSelfEntry(env) ?? resolveExisting(DEFAULT_PI, env);
+	const configured = resolveExisting(env[BTW_PI_ENV]?.trim(), env);
+	const selfCompiled = isCompiledPiExecutable(node);
+	if (configured) {
+		if (isCompiledPiExecutable(configured)) return { node, entry: configured, direct: true };
+		// A compiled Pi-Bolt executable cannot act as `node` for a JS entry.
+		if (selfCompiled) return { node, entry: node, direct: true };
+		return { node, entry: configured };
+	}
+	if (selfCompiled) return { node, entry: node, direct: true };
+	const entry = resolveSelfEntry(env) ?? resolveExisting(DEFAULT_PI, env);
 	if (!entry) return undefined;
 	return { node, entry };
 }
@@ -495,6 +519,7 @@ export function launchBtw(request: LaunchRequest): LaunchOutcome {
 			buildLauncherScript({
 				node: pi.node,
 				entry: pi.entry,
+				direct: pi.direct,
 				cwd: request.cwd,
 				env,
 				piFlags: request.piFlags,

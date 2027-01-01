@@ -16,6 +16,7 @@ import {
 	deriveTitle,
 	detectCurrentTerminal,
 	findExecutable,
+	isCompiledPiExecutable,
 	launchBtw,
 	normalizeQuestion,
 	resolvePiLaunch,
@@ -83,6 +84,19 @@ test("buildLauncherScript: absolute node/entry, env re-export, pause, self-clean
 	assert.match(script, /rm -rf -- "\$dir"/);
 });
 
+test("buildLauncherScript: compiled binary entry launches directly (no node prefix)", () => {
+	// Pi-Bolt (and any Bun-compiled Pi) is its own executable: resolvePiLaunch
+	// returns node === entry. The binary must not be passed as a script argument.
+	const script = buildLauncherScript({
+		node: "/opt/pi-bolt/pi",
+		entry: "/opt/pi-bolt/pi",
+		cwd: "/tmp/project",
+		piFlags: ["--model", "m"],
+	});
+	assert.match(script, /'\/opt\/pi-bolt\/pi' --fork "\$1" '--model' 'm' -- "\$\(cat "\$2"\)"/);
+	assert.doesNotMatch(script, /'\/opt\/pi-bolt\/pi' '\/opt\/pi-bolt\/pi'/);
+});
+
 test("buildEnvExports: shell-quotes values and skips unsafe names", () => {
 	const out = buildEnvExports({ GOOD: "a b", "bad-name": "x", IFS: " ", MISSING: undefined } as NodeJS.ProcessEnv);
 	assert.equal(out, "export GOOD='a b'");
@@ -103,6 +117,30 @@ test("resolvePiLaunch: PI_BTW_PI entry wins; node is this process's executable",
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("isCompiledPiExecutable: detects Pi-Bolt marker beside an executable", () => {
+	const dir = mkdtempSync(join(tmpdir(), "btw-compiled-"));
+	try {
+		const executable = join(dir, "pi");
+		writeFileSync(executable, "#!/bin/sh\n", "utf8");
+		assert.equal(isCompiledPiExecutable(executable), false);
+		writeFileSync(join(dir, "pi-bolt.txt"), "Pi-Bolt 1.7.4\n", "utf8");
+		assert.equal(isCompiledPiExecutable(executable), true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("buildLauncherScript: direct launch skips node even when paths differ", () => {
+	const script = buildLauncherScript({
+		node: "/opt/pi-bolt/pi",
+		entry: "/other/pi-bolt",
+		direct: true,
+		cwd: "/tmp/project",
+	});
+	assert.match(script, /'\/other\/pi-bolt' --fork "\$1" -- "\$\(cat "\$2"\)"/);
+	assert.doesNotMatch(script, /'\/opt\/pi-bolt\/pi'/);
 });
 
 test("resolvePiLaunch: skips a non-runnable TS self entry", () => {

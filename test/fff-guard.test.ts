@@ -7,9 +7,12 @@
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
-import { homedir } from "node:os";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	installInitFailureFilter,
+	isPiBoltInstall,
 	isStrict,
 	shouldSuppressInitFailure,
 	type NotifyCapableUi,
@@ -181,4 +184,15 @@ describe("isStrict", () => {
 		assert.equal(isStrict({ PI_FFF_GUARD_STRICT: "false" }), false);
 		assert.equal(isStrict({ PI_FFF_GUARD_STRICT: "maybe" }), false);
 	});
+});
+
+test("isPiBoltInstall detects the Pi-Bolt marker beside the executable", () => {
+	const dir = mkdtempSync(join(tmpdir(), "fff-guard-bolt-"));
+	try {
+		assert.equal(isPiBoltInstall(dir), false);
+		writeFileSync(join(dir, "pi-bolt.txt"), "Pi-Bolt 1.7.4 (Pi 1.12.0), linux-x64, JIT off\n", "utf8");
+		assert.equal(isPiBoltInstall(dir), true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
